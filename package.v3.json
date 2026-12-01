@@ -1,14 +1,15 @@
 {
   "QbRelay": {
     "name": "qB逐集接力下载",
-    "description": "面向小盘 VPS 的 PT 大季包逐集接力下载插件：自动分批勾选视频文件下载，配合 MoviePilot 下载器监控移动上传至 115 网盘后自动清理标签并接力下一集，同时内置磁盘水位保护。",
+    "description": "面向小盘 VPS 的 PT 大季包逐集接力下载插件：配合 MoviePilot 下载器监控（复制模式）逐集勾选下载，整理上传至 115 后自动删除已整理单集本地文件并接力下一集，可选清理小包，内置磁盘水位保护。",
     "labels": "下载,整理,qBittorrent",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "icon": "Qbittorrent_A.png",
     "author": "IOTA233",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.1.0": "适配 MP 复制（copy）整理模式：每集整理完成后先置优先级为 0 再精准删除本地已整理视频及字幕文件，避免 move 模式误删整季种子；新增路径映射配置、可选小包整理后自动清理开关及更严格的并发队列控制。",
       "v1.0.0": "首版发布：支持大季包自动逐集接力下载、MP 整理后自动清除已整理标签推进下一集、外挂字幕随集联动、磁盘水位暂停与恢复保护及进度面板展示。"
     },
     "plugin_readme": "https://raw.githubusercontent.com/IOTA233/IOTA233-MoviePilot-Plugins/main/plugins.v3/qbrelay/README.md"

@@ -1,11 +1,14 @@
 """
 qB逐集接力下载插件（MoviePilot V3）。
 
-面向小磁盘 VPS + PT 大季包 → 网盘（如 115）整理场景：
+面向小磁盘 VPS + PT 大季包 → 网盘（如 115）整理场景（推荐搭配 MP「下载器监控 + 复制(copy)模式」）：
 1. 拦截超过体积阈值的多视频文件种子，按自然顺序逐集（或按批次）勾选下载；
-2. 配合 MoviePilot 下载器监控，在单集整理入库并打上「已整理」标签后，自动将该集优先级改回 0、
-   移除「已整理」标签、勾选下一集继续下载；
-3. 支持控制同时活跃的接力种子数（默认 1 个）与内置磁盘水位保护，防止小盘爆盘。
+2. 配合 MoviePilot 下载器监控（copy 模式），在单集整理入库并打上「已整理」标签后：
+   - 先将该集（及字幕）优先级改回 0；
+   - 精准删除该集在本地磁盘上的文件以立刻释放空间；
+   - 移除「已整理」标签并勾选下一集继续下载；
+3. 可选清理非接力小包（单部电影/小剧集整理入库后自动删种及本地文件）；
+4. 支持控制同时活跃的接力种子数（默认 1 个）与内置磁盘水位保护，防止小盘爆盘。
 """
 
 import os
@@ -52,13 +55,21 @@ def _parse_tags(tags_str: Any) -> Set[str]:
     return {t.strip() for t in str(tags_str).split(",") if t.strip()}
 
 
+def _completed_vids_all(ordered: List[int], completed: List[int]) -> List[int]:
+    merged = list(completed)
+    for vid in ordered:
+        if vid not in merged:
+            merged.append(vid)
+    return merged
+
+
 class QbRelay(_PluginBase):
     """qBittorrent 逐集接力下载插件（MoviePilot V3）。"""
 
     plugin_name = "qB逐集接力下载"
-    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：按集分批勾选下载，MP 整理上传后自动清除已整理标签并推进下一集，内置磁盘水位保护。"
+    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，可选自动清理小包，内置磁盘水位保护。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
     project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
@@ -79,6 +90,9 @@ class QbRelay(_PluginBase):
     _only_mp_tag: bool = True
     _mp_tag: str = "MOVIEPILOT"
     _transferred_tag: str = "已整理"
+    _delete_transferred_files: bool = True
+    _path_mapping: str = "/home/iota:/iota"
+    _clean_small_torrents: bool = False
     _after_complete: str = "pause"  # pause | delete_torrent | delete_all
     _auto_resume: bool = True
     _min_free_gb: float = 15.0
@@ -104,6 +118,9 @@ class QbRelay(_PluginBase):
             self._only_mp_tag = bool(config.get("only_mp_tag", True))
             self._mp_tag = (config.get("mp_tag") or "MOVIEPILOT").strip()
             self._transferred_tag = (config.get("transferred_tag") or "已整理").strip()
+            self._delete_transferred_files = bool(config.get("delete_transferred_files", True))
+            self._path_mapping = (config.get("path_mapping") if config.get("path_mapping") is not None else "/home/iota:/iota").strip()
+            self._clean_small_torrents = bool(config.get("clean_small_torrents", False))
             self._after_complete = config.get("after_complete") or "pause"
             self._auto_resume = bool(config.get("auto_resume", True))
             self._min_free_gb = max(0.0, float(config.get("min_free_gb") if config.get("min_free_gb") is not None else 15.0))
@@ -129,6 +146,9 @@ class QbRelay(_PluginBase):
             "only_mp_tag": self._only_mp_tag,
             "mp_tag": self._mp_tag,
             "transferred_tag": self._transferred_tag,
+            "delete_transferred_files": self._delete_transferred_files,
+            "path_mapping": self._path_mapping,
+            "clean_small_torrents": self._clean_small_torrents,
             "after_complete": self._after_complete,
             "auto_resume": self._auto_resume,
             "min_free_gb": self._min_free_gb,
@@ -194,7 +214,7 @@ class QbRelay(_PluginBase):
         self._debounce_timer = timer
         timer.start()
 
-    # ---- 下载器与磁盘工具 ----
+    # ---- 下载器、路径映射与磁盘工具 ----
 
     def _get_qb_services(self) -> Dict[str, ServiceInfo]:
         try:
@@ -216,6 +236,59 @@ class QbRelay(_PluginBase):
         except Exception as err:
             logger.warning(f"{self.LOG_TAG}读取磁盘空间失败 ({path}): {err}")
             return None
+
+    def _map_qb_path_to_local(self, qb_path: str) -> str:
+        """将 qB 报告的宿主机路径映射为 MP 容器内可访问路径（支持多行 src:dst）。"""
+        if not qb_path:
+            return qb_path
+        norm = qb_path.rstrip("/")
+        if self._path_mapping:
+            for line in self._path_mapping.splitlines():
+                line = line.strip()
+                if not line or ":" not in line:
+                    continue
+                src, dst = line.split(":", 1)
+                src = src.strip().rstrip("/")
+                dst = dst.strip().rstrip("/")
+                if src and (norm == src or norm.startswith(src + "/")):
+                    return dst + norm[len(src):]
+        return qb_path
+
+    def _delete_local_files(self, save_path: str, files: List[Any], target_ids: Set[int]) -> Tuple[int, int]:
+        """
+        删除已整理批次对应的本地文件，返回 (成功删除文件数, 释放字节数)。
+        """
+        if not self._delete_transferred_files or not save_path or not target_ids:
+            return 0, 0
+
+        mapped_save = Path(self._map_qb_path_to_local(save_path))
+        deleted_count = 0
+        freed_bytes = 0
+
+        for idx, f in enumerate(files):
+            fid = int(getattr(f, "index", f.get("index", idx) if isinstance(f, dict) else idx))
+            if fid not in target_ids:
+                continue
+            rel_name = str(getattr(f, "name", f.get("name", "") if isinstance(f, dict) else ""))
+            if not rel_name:
+                continue
+
+            # 尝试主文件路径与可能的 .!qB 残留
+            for candidate_rel in (rel_name, f"{rel_name}.!qB"):
+                full_path = mapped_save / candidate_rel
+                try:
+                    if full_path.is_file():
+                        fsize = full_path.stat().st_size
+                        full_path.unlink()
+                        deleted_count += 1
+                        freed_bytes += fsize
+                        logger.info(
+                            f"{self.LOG_TAG}已删除本地已整理文件: {full_path} ({fsize / (1024 ** 3):.2f} GB)"
+                        )
+                except Exception as err:
+                    logger.warning(f"{self.LOG_TAG}删除本地文件失败 ({full_path}): {err}")
+
+        return deleted_count, freed_bytes
 
     def _send_notice(self, title: str, text: str):
         if not self._notify:
@@ -252,7 +325,6 @@ class QbRelay(_PluginBase):
             p = Path(name)
             ext = p.suffix.lower()
             if ext in VIDEO_EXTS:
-                # 排除常见样片小文件
                 if "sample" in p.stem.lower() and size < 150 * 1024 * 1024:
                     continue
                 videos.append((name, file_id))
@@ -355,8 +427,14 @@ class QbRelay(_PluginBase):
                 logger.warning(f"{self.LOG_TAG}[{svc_name}] 获取种子列表失败")
                 continue
 
-            # 按添加时间先后排序，先加入的优先接力
-            torrents_sorted = sorted(torrents, key=lambda t: getattr(t, "added_on", 0) or 0)
+            # 优先处理已在接力且正在下载的，其次按添加时间先后
+            def _sort_key(tor: Any) -> Tuple[int, int]:
+                h = str(getattr(tor, "hash", ""))
+                is_running = 0 if (h in relay_tasks and relay_tasks[h].get("status") == "downloading") else 1
+                added = int(getattr(tor, "added_on", 0) or 0)
+                return (is_running, added)
+
+            torrents_sorted = sorted(torrents, key=_sort_key)
 
             for t in torrents_sorted:
                 thash = str(getattr(t, "hash", ""))
@@ -367,6 +445,8 @@ class QbRelay(_PluginBase):
                 tname = str(getattr(t, "name", thash))
                 tstate = str(getattr(t, "state", ""))
                 tsize = int(getattr(t, "size", 0) or 0)
+                tprogress = float(getattr(t, "progress", 0) or 0)
+                tsave_path = str(getattr(t, "save_path", "") or "")
                 tags = _parse_tags(getattr(t, "tags", ""))
 
                 if DONE_TAG in tags:
@@ -375,13 +455,29 @@ class QbRelay(_PluginBase):
                 if self._only_mp_tag and self._mp_tag and self._mp_tag not in tags:
                     continue
 
-                # 情况 A：尚未接管的新大季包
+                # 情况 A：尚未在接力队列中的种子
                 if thash not in relay_tasks:
                     threshold_bytes = int(self._size_threshold_gb * (1024 ** 3))
+
+                    # 若开启了「小包整理后自动清理」，处理已完成且已整理的非接力种子
+                    if (
+                        self._clean_small_torrents
+                        and RELAY_TAG not in tags
+                        and self._transferred_tag in tags
+                        and tprogress >= 0.999
+                    ):
+                        files = qb.get_files(tid=thash) or []
+                        ordered_vids, _, _ = self._extract_video_and_sub_map(files)
+                        if tsize < threshold_bytes or len(ordered_vids) < 2:
+                            logger.info(
+                                f"{self.LOG_TAG}[{svc_name}] 小包/单文件《{tname}》已整理入库，自动删除种子及本地文件"
+                            )
+                            qb.delete_torrents(delete_file=True, ids=thash)
+                            continue
+
                     if tsize < threshold_bytes:
                         continue
-                    # 已经 100% 完成且带已整理标签的跳过
-                    if self._transferred_tag in tags and float(getattr(t, "progress", 0) or 0) >= 0.999:
+                    if self._transferred_tag in tags and tprogress >= 0.999:
                         continue
 
                     files = qb.get_files(tid=thash)
@@ -441,7 +537,10 @@ class QbRelay(_PluginBase):
                         continue
                     _, video_to_subs, all_ids = self._extract_video_and_sub_map(files)
 
+                    # 收集当前批次涉及的视频 + 字幕 file_id
+                    done_file_ids: Set[int] = set(active_ids)
                     for vid in active_ids:
+                        done_file_ids.update(video_to_subs.get(vid, []))
                         if vid not in completed_ids:
                             completed_ids.append(vid)
 
@@ -452,8 +551,11 @@ class QbRelay(_PluginBase):
                         for vid in next_batch:
                             enable_ids.extend(video_to_subs.get(vid, []))
 
-                        # 先将已整理集置 0，仅勾选下一批，再移除已整理标签
+                        # 1. 先将已整理集置 0，仅勾选下一批
                         self._set_batch_priorities(qb, thash, all_ids, enable_ids)
+                        # 2. 精准删除已整理集的本地文件释放空间（适配 copy 模式）
+                        del_cnt, freed_b = self._delete_local_files(tsave_path, files, done_file_ids)
+                        # 3. 移除已整理标签
                         qb.remove_torrents_tag(ids=thash, tag=self._transferred_tag)
 
                         if active_relay_count < self._max_active_relays and not self._disk_paused:
@@ -465,7 +567,8 @@ class QbRelay(_PluginBase):
                             status = "queued"
 
                         logger.info(
-                            f"{self.LOG_TAG}[{svc_name}] 《{tname}》已完成 {len(completed_ids)}/{len(ordered_vids)} 集，"
+                            f"{self.LOG_TAG}[{svc_name}] 《{tname}》已完成 {len(completed_ids)}/{len(ordered_vids)} 集"
+                            f"（本地清理 {del_cnt} 文件 / {freed_b / (1024 ** 3):.2f}GB），"
                             f"推进下一批 file_ids={next_batch}（状态={status}）"
                         )
                         task.update({
@@ -477,15 +580,16 @@ class QbRelay(_PluginBase):
                         state_changed = True
                     else:
                         # 全部集数整理完成！
-                        logger.info(
-                            f"{self.LOG_TAG}[{svc_name}] 《{tname}》全部 {len(ordered_vids)} 集已整理入库！"
-                            f"执行收尾动作: {self._after_complete}"
-                        )
-                        # 将所有文件优先级设回 0，避免后续报错
                         qb.set_files(torrent_hash=thash, file_ids=all_ids, priority=0)
+                        del_cnt, freed_b = self._delete_local_files(tsave_path, files, done_file_ids)
                         qb.set_torrents_tag(ids=thash, tags=[DONE_TAG])
                         if RELAY_TAG in tags:
                             qb.remove_torrents_tag(ids=thash, tag=RELAY_TAG)
+
+                        logger.info(
+                            f"{self.LOG_TAG}[{svc_name}] 《{tname}》全部 {len(ordered_vids)} 集已整理入库！"
+                            f"（尾集清理 {del_cnt} 文件 / {freed_b / (1024 ** 3):.2f}GB），执行收尾动作: {self._after_complete}"
+                        )
 
                         if self._after_complete == "pause":
                             qb.stop_torrents(ids=thash)
@@ -496,7 +600,7 @@ class QbRelay(_PluginBase):
 
                         task.update({
                             "active_ids": [],
-                            "completed_ids": completed_vids_all(ordered_vids, completed_ids),
+                            "completed_ids": _completed_vids_all(ordered_vids, completed_ids),
                             "status": "completed",
                             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         })
@@ -506,7 +610,7 @@ class QbRelay(_PluginBase):
                             f"《{tname}》全部 {len(ordered_vids)} 集已逐集下载并整理至网盘，已执行收尾动作：{self._after_complete}。",
                         )
                 else:
-                    # 尚未整理完成，协调并发队列（仅允许 max_active_relays 个同时下载）
+                    # 尚未整理完成，严格协调并发队列（仅允许 max_active_relays 个同时下载）
                     if task.get("status") != "completed":
                         if active_relay_count < self._max_active_relays and not self._disk_paused:
                             active_relay_count += 1
@@ -520,7 +624,7 @@ class QbRelay(_PluginBase):
                         else:
                             if tstate in DOWNLOADING_STATES:
                                 qb.stop_torrents(ids=thash)
-                                logger.info(f"{self.LOG_TAG}[{svc_name}] 并发已满，暂缓《{tname}》进入排队")
+                                logger.info(f"{self.LOG_TAG}[{svc_name}] 并发已满，暂停《{tname}》进入排队")
                             if task.get("status") != "queued":
                                 task["status"] = "queued"
                                 task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -570,39 +674,71 @@ class QbRelay(_PluginBase):
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {"model": "enabled", "label": "启用插件"},
-                                    }
+                                    {"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {"model": "onlyonce", "label": "立即运行一次"},
-                                    }
+                                    {"component": "VSwitch", "props": {"model": "onlyonce", "label": "立即运行一次"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {"model": "notify", "label": "发送通知"},
-                                    }
+                                    {"component": "VSwitch", "props": {"model": "notify", "label": "发送通知"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
+                                    {"component": "VSwitch", "props": {"model": "only_mp_tag", "label": "仅接管MP标签种子"}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
                                     {
                                         "component": "VSwitch",
-                                        "props": {"model": "only_mp_tag", "label": "仅接管MP标签种子"},
+                                        "props": {
+                                            "model": "delete_transferred_files",
+                                            "label": "单集整理后删除本地文件（copy模式必开）",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "clean_small_torrents",
+                                            "label": "小包/单部电影整理后自动删种及文件",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "auto_resume",
+                                            "label": "空间充足时自动恢复暂停种子",
+                                        },
                                     }
                                 ],
                             },
@@ -657,11 +793,7 @@ class QbRelay(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {
-                                            "model": "size_threshold_gb",
-                                            "label": "触发接力体积阈值 (GB)",
-                                            "type": "number",
-                                        },
+                                        "props": {"model": "size_threshold_gb", "label": "触发接力体积阈值 (GB)", "type": "number"},
                                     }
                                 ],
                             },
@@ -671,11 +803,7 @@ class QbRelay(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {
-                                            "model": "batch_size",
-                                            "label": "每轮同时下载集数",
-                                            "type": "number",
-                                        },
+                                        "props": {"model": "batch_size", "label": "每轮同时下载集数", "type": "number"},
                                     }
                                 ],
                             },
@@ -685,11 +813,7 @@ class QbRelay(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {
-                                            "model": "max_active_relays",
-                                            "label": "最大并发接力种子数",
-                                            "type": "number",
-                                        },
+                                        "props": {"model": "max_active_relays", "label": "最大并发接力种子数", "type": "number"},
                                     }
                                 ],
                             },
@@ -699,11 +823,7 @@ class QbRelay(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {
-                                            "model": "interval_minutes",
-                                            "label": "兜底巡检间隔 (分钟)",
-                                            "type": "number",
-                                        },
+                                        "props": {"model": "interval_minutes", "label": "兜底巡检间隔 (分钟)", "type": "number"},
                                     }
                                 ],
                             },
@@ -718,11 +838,7 @@ class QbRelay(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {
-                                            "model": "min_free_gb",
-                                            "label": "磁盘最低保留空间 (GB, 0禁用)",
-                                            "type": "number",
-                                        },
+                                        "props": {"model": "min_free_gb", "label": "磁盘最低保留空间 (GB, 0禁用)", "type": "number"},
                                     }
                                 ],
                             },
@@ -732,10 +848,7 @@ class QbRelay(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {
-                                            "model": "disk_check_path",
-                                            "label": "磁盘检测路径（容器内）",
-                                        },
+                                        "props": {"model": "disk_check_path", "label": "磁盘检测路径（容器内）"},
                                     }
                                 ],
                             },
@@ -744,8 +857,8 @@ class QbRelay(_PluginBase):
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
-                                        "component": "VSwitch",
-                                        "props": {"model": "auto_resume", "label": "空间充足时自动恢复暂停种子"},
+                                        "component": "VTextField",
+                                        "props": {"model": "path_mapping", "label": "qB→容器路径映射（如 /home/iota:/iota）"},
                                     }
                                 ],
                             },
@@ -763,7 +876,7 @@ class QbRelay(_PluginBase):
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
-                                            "text": "请确保 MoviePilot 目录配置使用「下载器监控」且整理模式为「移动（move）」到 115 网盘。插件会在每集整理完成（打上「已整理」标签）后自动将已整理集置 0 并推进下一集。",
+                                            "text": "请将 MoviePilot 目录配置设为「下载器监控」+「复制 (copy)」模式！避免 move 模式在整理完第 1 集后直接删除整个种子。本插件会在每集打上「已整理」标签后自动置优先级为 0、删除本地已整理文件并接力下一集。",
                                         },
                                     }
                                 ],
@@ -784,6 +897,9 @@ class QbRelay(_PluginBase):
             "only_mp_tag": True,
             "mp_tag": "MOVIEPILOT",
             "transferred_tag": "已整理",
+            "delete_transferred_files": True,
+            "path_mapping": "/home/iota:/iota",
+            "clean_small_torrents": False,
             "after_complete": "pause",
             "auto_resume": True,
             "min_free_gb": 15,
@@ -877,11 +993,3 @@ class QbRelay(_PluginBase):
                 ],
             }
         ]
-
-
-def completed_vids_all(ordered: List[int], completed: List[int]) -> List[int]:
-    merged = list(completed)
-    for vid in ordered:
-        if vid not in merged:
-            merged.append(vid)
-    return merged
