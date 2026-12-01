@@ -11,5 +11,5 @@
 在 MoviePilot V3 的「插件市场 → 插件库设置」中添加本仓库地址：
 
 ```text
-https://github.com/IOTA233/MoviePilot-Plugins/
+https://github.com/IOTA233/IOTA233-MoviePilot-Plugins/
 ```

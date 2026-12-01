@@ -61,7 +61,7 @@ class QbRelay(_PluginBase):
     plugin_version = "1.0.0"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
-    project_url = "https://github.com/IOTA233/MoviePilot-Plugins"
+    project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
     plugin_config_prefix = "qbrelay_"
     plugin_order = 25
     auth_level = 1

@@ -11,6 +11,6 @@
     "history": {
       "v1.0.0": "首版发布：支持大季包自动逐集接力下载、MP 整理后自动清除已整理标签推进下一集、外挂字幕随集联动、磁盘水位暂停与恢复保护及进度面板展示。"
     },
-    "plugin_readme": "https://raw.githubusercontent.com/IOTA233/MoviePilot-Plugins/main/plugins.v3/qbrelay/README.md"
+    "plugin_readme": "https://raw.githubusercontent.com/IOTA233/IOTA233-MoviePilot-Plugins/main/plugins.v3/qbrelay/README.md"
   }
 }
