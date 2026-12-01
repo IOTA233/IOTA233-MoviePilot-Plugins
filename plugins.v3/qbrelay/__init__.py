@@ -69,7 +69,7 @@ class QbRelay(_PluginBase):
     plugin_name = "qB逐集接力下载"
     plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，可选自动清理小包，内置磁盘水位保护。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
     project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
@@ -407,9 +407,9 @@ class QbRelay(_PluginBase):
                     self._send_notice(
                         "qB逐集接力：磁盘空间不足已暂停",
                         f"检测路径 {self._disk_check_path} 剩余 {free_gb} GB（低于 {self._min_free_gb} GB），"
-                        f"已自动暂停下载任务，待恢复至 {self._min_free_gb + self._resume_buffer_gb:.1f} GB 后自动恢复。",
+                        f"已自动暂停下载任务（仍继续清理已整理文件以释放空间），待恢复至 {self._min_free_gb + self._resume_buffer_gb:.1f} GB 后自动恢复。",
                     )
-                return
+                # 注意：此处不提前 return，允许继续执行已整理小包/已整理单集的本地清理以自愈释放空间
             elif self._disk_paused and free_gb >= (self._min_free_gb + self._resume_buffer_gb):
                 logger.info(f"{self.LOG_TAG}磁盘剩余空间已恢复至 {free_gb}GB，解除水位暂停状态")
                 self._disk_paused = False
