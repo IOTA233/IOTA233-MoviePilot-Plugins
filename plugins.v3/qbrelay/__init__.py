@@ -1,0 +1,887 @@
+"""
+qB逐集接力下载插件（MoviePilot V3）。
+
+面向小磁盘 VPS + PT 大季包 → 网盘（如 115）整理场景：
+1. 拦截超过体积阈值的多视频文件种子，按自然顺序逐集（或按批次）勾选下载；
+2. 配合 MoviePilot 下载器监控，在单集整理入库并打上「已整理」标签后，自动将该集优先级改回 0、
+   移除「已整理」标签、勾选下一集继续下载；
+3. 支持控制同时活跃的接力种子数（默认 1 个）与内置磁盘水位保护，防止小盘爆盘。
+"""
+
+import os
+import re
+import shutil
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from apscheduler.triggers.interval import IntervalTrigger
+
+from app.schemas import ServiceInfo
+from app.schemas.types import EventType, NotificationType
+from app.sdk.events import Event, eventmanager
+from app.sdk.logging import logger
+from app.sdk.plugin import _PluginBase
+from app.sdk.services import DownloaderHelper
+
+VIDEO_EXTS = {
+    ".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".mov",
+    ".wmv", ".flv", ".webm", ".rmvb", ".iso",
+}
+SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".sub", ".sup", ".vtt"}
+PAUSED_DL_STATES = {"pausedDL", "stoppedDL"}
+DOWNLOADING_STATES = {
+    "downloading", "stalledDL", "metaDL", "forcedDL",
+    "queuedDL", "allocating", "checkingDL",
+}
+RELAY_TAG = "QB_RELAY"
+DONE_TAG = "RELAY_DONE"
+
+
+def _natural_key(text: str) -> List[Any]:
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
+
+
+def _parse_tags(tags_str: Any) -> Set[str]:
+    if not tags_str:
+        return set()
+    if isinstance(tags_str, (list, tuple, set)):
+        return {str(t).strip() for t in tags_str if str(t).strip()}
+    return {t.strip() for t in str(tags_str).split(",") if t.strip()}
+
+
+class QbRelay(_PluginBase):
+    """qBittorrent 逐集接力下载插件（MoviePilot V3）。"""
+
+    plugin_name = "qB逐集接力下载"
+    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：按集分批勾选下载，MP 整理上传后自动清除已整理标签并推进下一集，内置磁盘水位保护。"
+    plugin_icon = "Qbittorrent_A.png"
+    plugin_version = "1.0.0"
+    plugin_author = "IOTA233"
+    author_url = "https://github.com/IOTA233"
+    project_url = "https://github.com/IOTA233/MoviePilot-Plugins"
+    plugin_config_prefix = "qbrelay_"
+    plugin_order = 25
+    auth_level = 1
+
+    LOG_TAG = "[qB逐集接力] "
+
+    _enabled: bool = False
+    _onlyonce: bool = False
+    _notify: bool = True
+    _downloaders: List[str] = []
+    _interval_minutes: int = 2
+    _size_threshold_gb: float = 20.0
+    _batch_size: int = 1
+    _max_active_relays: int = 1
+    _only_mp_tag: bool = True
+    _mp_tag: str = "MOVIEPILOT"
+    _transferred_tag: str = "已整理"
+    _after_complete: str = "pause"  # pause | delete_torrent | delete_all
+    _auto_resume: bool = True
+    _min_free_gb: float = 15.0
+    _resume_buffer_gb: float = 10.0
+    _disk_check_path: str = "/iota/Downloads"
+
+    _lock = threading.Lock()
+    _debounce_timer: Optional[threading.Timer] = None
+    _disk_paused: bool = False
+    _last_disk_alert_ts: float = 0.0
+
+    def init_plugin(self, config: dict = None):
+        self.stop_service()
+        if config:
+            self._enabled = bool(config.get("enabled", False))
+            self._onlyonce = bool(config.get("onlyonce", False))
+            self._notify = bool(config.get("notify", True))
+            self._downloaders = config.get("downloaders") or []
+            self._interval_minutes = max(1, int(config.get("interval_minutes") or 2))
+            self._size_threshold_gb = max(1.0, float(config.get("size_threshold_gb") or 20.0))
+            self._batch_size = max(1, int(config.get("batch_size") or 1))
+            self._max_active_relays = max(1, int(config.get("max_active_relays") or 1))
+            self._only_mp_tag = bool(config.get("only_mp_tag", True))
+            self._mp_tag = (config.get("mp_tag") or "MOVIEPILOT").strip()
+            self._transferred_tag = (config.get("transferred_tag") or "已整理").strip()
+            self._after_complete = config.get("after_complete") or "pause"
+            self._auto_resume = bool(config.get("auto_resume", True))
+            self._min_free_gb = max(0.0, float(config.get("min_free_gb") if config.get("min_free_gb") is not None else 15.0))
+            self._resume_buffer_gb = max(5.0, float(config.get("resume_buffer_gb") or 10.0))
+            self._disk_check_path = (config.get("disk_check_path") or "/iota/Downloads").strip()
+
+        if self._onlyonce:
+            logger.info(f"{self.LOG_TAG}收到立即运行指令，开始执行一次巡检")
+            self._onlyonce = False
+            self.update_config(self._build_current_config())
+            self._schedule_debounced_check(delay=1.0)
+
+    def _build_current_config(self) -> Dict[str, Any]:
+        return {
+            "enabled": self._enabled,
+            "onlyonce": False,
+            "notify": self._notify,
+            "downloaders": self._downloaders,
+            "interval_minutes": self._interval_minutes,
+            "size_threshold_gb": self._size_threshold_gb,
+            "batch_size": self._batch_size,
+            "max_active_relays": self._max_active_relays,
+            "only_mp_tag": self._only_mp_tag,
+            "mp_tag": self._mp_tag,
+            "transferred_tag": self._transferred_tag,
+            "after_complete": self._after_complete,
+            "auto_resume": self._auto_resume,
+            "min_free_gb": self._min_free_gb,
+            "resume_buffer_gb": self._resume_buffer_gb,
+            "disk_check_path": self._disk_check_path,
+        }
+
+    def get_state(self) -> bool:
+        return self._enabled
+
+    @staticmethod
+    def get_command() -> List[Dict[str, Any]]:
+        return []
+
+    def get_api(self) -> List[Dict[str, Any]]:
+        return []
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        if self._enabled:
+            return [
+                {
+                    "id": "QbRelayCheck",
+                    "name": "qB逐集接力定时巡检",
+                    "trigger": IntervalTrigger(minutes=self._interval_minutes),
+                    "func": self.run_relay_check,
+                    "kwargs": {},
+                }
+            ]
+        return []
+
+    def stop_service(self):
+        if self._debounce_timer:
+            try:
+                self._debounce_timer.cancel()
+            except Exception:
+                pass
+            self._debounce_timer = None
+
+    # ---- 事件监听 ----
+
+    @eventmanager.register(EventType.DownloadAdded)
+    def on_download_added(self, event: Event):
+        if not self._enabled:
+            return
+        logger.debug(f"{self.LOG_TAG}监听到 DownloadAdded 事件，3 秒后触发接力检查")
+        self._schedule_debounced_check(delay=3.0)
+
+    @eventmanager.register(EventType.TransferComplete)
+    def on_transfer_complete(self, event: Event):
+        if not self._enabled:
+            return
+        logger.debug(f"{self.LOG_TAG}监听到 TransferComplete 事件，2 秒后触发接力推进")
+        self._schedule_debounced_check(delay=2.0)
+
+    def _schedule_debounced_check(self, delay: float = 2.0):
+        if self._debounce_timer:
+            try:
+                self._debounce_timer.cancel()
+            except Exception:
+                pass
+        timer = threading.Timer(delay, self.run_relay_check)
+        timer.daemon = True
+        self._debounce_timer = timer
+        timer.start()
+
+    # ---- 下载器与磁盘工具 ----
+
+    def _get_qb_services(self) -> Dict[str, ServiceInfo]:
+        try:
+            all_qb = DownloaderHelper().get_services(type_filter="qbittorrent") or {}
+        except Exception as err:
+            logger.error(f"{self.LOG_TAG}获取 qBittorrent 下载器列表失败: {err}")
+            return {}
+        if self._downloaders:
+            return {name: svc for name, svc in all_qb.items() if name in self._downloaders and svc.instance}
+        return {name: svc for name, svc in all_qb.items() if svc.instance}
+
+    def _get_free_disk_gb(self) -> Optional[float]:
+        path = self._disk_check_path or "/"
+        if not os.path.exists(path):
+            path = "/"
+        try:
+            usage = shutil.disk_usage(path)
+            return round(usage.free / (1024 ** 3), 2)
+        except Exception as err:
+            logger.warning(f"{self.LOG_TAG}读取磁盘空间失败 ({path}): {err}")
+            return None
+
+    def _send_notice(self, title: str, text: str):
+        if not self._notify:
+            return
+        try:
+            self.post_message(
+                mtype=NotificationType.Download,
+                title=title,
+                text=text,
+            )
+        except Exception as err:
+            logger.warning(f"{self.LOG_TAG}发送通知失败: {err}")
+
+    # ---- 文件分析与优先级辅助 ----
+
+    @staticmethod
+    def _extract_video_and_sub_map(files: List[Any]) -> Tuple[List[int], Dict[int, List[int]], List[int]]:
+        """
+        返回:
+          - ordered_video_ids: 按自然顺序排列的视频文件 index 列表
+          - video_to_subs: 每个视频 index 对应的同主名外挂字幕 index 列表
+          - all_file_ids: 全部文件 index 列表
+        """
+        all_ids: List[int] = []
+        videos: List[Tuple[str, int]] = []
+        subtitles: List[Tuple[Path, int]] = []
+
+        for idx, f in enumerate(files):
+            file_id = int(getattr(f, "index", f.get("index", idx) if isinstance(f, dict) else idx))
+            name = str(getattr(f, "name", f.get("name", "") if isinstance(f, dict) else ""))
+            size = int(getattr(f, "size", f.get("size", 0) if isinstance(f, dict) else 0))
+            all_ids.append(file_id)
+
+            p = Path(name)
+            ext = p.suffix.lower()
+            if ext in VIDEO_EXTS:
+                # 排除常见样片小文件
+                if "sample" in p.stem.lower() and size < 150 * 1024 * 1024:
+                    continue
+                videos.append((name, file_id))
+            elif ext in SUBTITLE_EXTS:
+                subtitles.append((p, file_id))
+
+        videos.sort(key=lambda item: _natural_key(item[0]))
+        ordered_video_ids = [vid for _, vid in videos]
+
+        video_to_subs: Dict[int, List[int]] = {vid: [] for vid in ordered_video_ids}
+        video_paths = {vid: Path(name) for name, vid in videos}
+        for sub_path, sub_id in subtitles:
+            for vid, vpath in video_paths.items():
+                if sub_path.parent == vpath.parent and sub_path.stem.lower().startswith(vpath.stem.lower()):
+                    video_to_subs[vid].append(sub_id)
+                    break
+
+        return ordered_video_ids, video_to_subs, all_ids
+
+    @staticmethod
+    def _set_batch_priorities(
+        qb: Any,
+        torrent_hash: str,
+        all_ids: List[int],
+        enable_ids: List[int],
+    ) -> bool:
+        enable_set = set(enable_ids)
+        disable_ids = [fid for fid in all_ids if fid not in enable_set]
+        ok = True
+        if disable_ids:
+            ok = qb.set_files(torrent_hash=torrent_hash, file_ids=disable_ids, priority=0) and ok
+        if enable_ids:
+            ok = qb.set_files(torrent_hash=torrent_hash, file_ids=enable_ids, priority=1) and ok
+        return ok
+
+    # ---- 核心巡检逻辑 ----
+
+    def run_relay_check(self):
+        if not self._enabled:
+            return
+        if not self._lock.acquire(blocking=False):
+            logger.debug(f"{self.LOG_TAG}上一次巡检尚未结束，跳过本次触发")
+            return
+        try:
+            self._run_check_impl()
+        except Exception as err:
+            logger.error(f"{self.LOG_TAG}巡检执行异常: {err}", exc_info=True)
+        finally:
+            self._lock.release()
+
+    def _run_check_impl(self):
+        services = self._get_qb_services()
+        if not services:
+            logger.debug(f"{self.LOG_TAG}未找到可用的 qBittorrent 下载器实例")
+            return
+
+        # 1. 磁盘水位检查
+        free_gb = self._get_free_disk_gb()
+        if self._min_free_gb > 0 and free_gb is not None:
+            if free_gb < self._min_free_gb:
+                logger.warning(
+                    f"{self.LOG_TAG}磁盘剩余空间 {free_gb}GB 低于阈值 {self._min_free_gb}GB，暂停所有下载中任务"
+                )
+                for svc_name, svc in services.items():
+                    qb = svc.instance
+                    torrents, err = qb.get_torrents()
+                    if err or not torrents:
+                        continue
+                    dl_hashes = [
+                        t.hash for t in torrents
+                        if getattr(t, "state", "") in DOWNLOADING_STATES
+                    ]
+                    if dl_hashes:
+                        qb.stop_torrents(ids=dl_hashes)
+                        logger.info(f"{self.LOG_TAG}[{svc_name}] 已暂停 {len(dl_hashes)} 个下载中任务")
+                self._disk_paused = True
+                now_ts = time.time()
+                if now_ts - self._last_disk_alert_ts > 1800:
+                    self._last_disk_alert_ts = now_ts
+                    self._send_notice(
+                        "qB逐集接力：磁盘空间不足已暂停",
+                        f"检测路径 {self._disk_check_path} 剩余 {free_gb} GB（低于 {self._min_free_gb} GB），"
+                        f"已自动暂停下载任务，待恢复至 {self._min_free_gb + self._resume_buffer_gb:.1f} GB 后自动恢复。",
+                    )
+                return
+            elif self._disk_paused and free_gb >= (self._min_free_gb + self._resume_buffer_gb):
+                logger.info(f"{self.LOG_TAG}磁盘剩余空间已恢复至 {free_gb}GB，解除水位暂停状态")
+                self._disk_paused = False
+
+        # 2. 读取持久化状态
+        relay_tasks: Dict[str, Dict[str, Any]] = self.get_data("relay_tasks") or {}
+        state_changed = False
+        existing_hashes: Set[str] = set()
+        active_relay_count = 0
+
+        for svc_name, svc in services.items():
+            qb = svc.instance
+            torrents, err = qb.get_torrents()
+            if err:
+                logger.warning(f"{self.LOG_TAG}[{svc_name}] 获取种子列表失败")
+                continue
+
+            # 按添加时间先后排序，先加入的优先接力
+            torrents_sorted = sorted(torrents, key=lambda t: getattr(t, "added_on", 0) or 0)
+
+            for t in torrents_sorted:
+                thash = str(getattr(t, "hash", ""))
+                if not thash:
+                    continue
+                existing_hashes.add(thash)
+
+                tname = str(getattr(t, "name", thash))
+                tstate = str(getattr(t, "state", ""))
+                tsize = int(getattr(t, "size", 0) or 0)
+                tags = _parse_tags(getattr(t, "tags", ""))
+
+                if DONE_TAG in tags:
+                    continue
+
+                if self._only_mp_tag and self._mp_tag and self._mp_tag not in tags:
+                    continue
+
+                # 情况 A：尚未接管的新大季包
+                if thash not in relay_tasks:
+                    threshold_bytes = int(self._size_threshold_gb * (1024 ** 3))
+                    if tsize < threshold_bytes:
+                        continue
+                    # 已经 100% 完成且带已整理标签的跳过
+                    if self._transferred_tag in tags and float(getattr(t, "progress", 0) or 0) >= 0.999:
+                        continue
+
+                    files = qb.get_files(tid=thash)
+                    if not files:
+                        continue
+                    ordered_vids, video_to_subs, all_ids = self._extract_video_and_sub_map(files)
+                    if len(ordered_vids) < 2:
+                        continue
+
+                    first_batch = ordered_vids[:self._batch_size]
+                    enable_ids = list(first_batch)
+                    for vid in first_batch:
+                        enable_ids.extend(video_to_subs.get(vid, []))
+
+                    logger.info(
+                        f"{self.LOG_TAG}[{svc_name}] 接管大季包《{tname}》"
+                        f"（总 {tsize / (1024 ** 3):.1f}GB，共 {len(ordered_vids)} 集），"
+                        f"首批下载 file_ids={first_batch}"
+                    )
+                    self._set_batch_priorities(qb, thash, all_ids, enable_ids)
+                    if RELAY_TAG not in tags:
+                        qb.set_torrents_tag(ids=thash, tags=[RELAY_TAG])
+
+                    if active_relay_count < self._max_active_relays and not self._disk_paused:
+                        if self._auto_resume and tstate in PAUSED_DL_STATES:
+                            qb.start_torrents(ids=thash)
+                        active_relay_count += 1
+                        status = "downloading"
+                    else:
+                        if tstate in DOWNLOADING_STATES:
+                            qb.stop_torrents(ids=thash)
+                        status = "queued"
+
+                    relay_tasks[thash] = {
+                        "downloader": svc_name,
+                        "name": tname,
+                        "total_videos": len(ordered_vids),
+                        "ordered_video_ids": ordered_vids,
+                        "active_ids": first_batch,
+                        "completed_ids": [],
+                        "status": status,
+                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    state_changed = True
+                    continue
+
+                # 情况 B：已在接力队列中的种子
+                task = relay_tasks[thash]
+                ordered_vids = list(task.get("ordered_video_ids") or [])
+                active_ids = list(task.get("active_ids") or [])
+                completed_ids = list(task.get("completed_ids") or [])
+
+                # 检查当前批次是否已被 MP 整理（带有已整理标签）
+                if self._transferred_tag and self._transferred_tag in tags:
+                    files = qb.get_files(tid=thash)
+                    if not files:
+                        continue
+                    _, video_to_subs, all_ids = self._extract_video_and_sub_map(files)
+
+                    for vid in active_ids:
+                        if vid not in completed_ids:
+                            completed_ids.append(vid)
+
+                    remaining = [vid for vid in ordered_vids if vid not in completed_ids]
+                    if remaining:
+                        next_batch = remaining[:self._batch_size]
+                        enable_ids = list(next_batch)
+                        for vid in next_batch:
+                            enable_ids.extend(video_to_subs.get(vid, []))
+
+                        # 先将已整理集置 0，仅勾选下一批，再移除已整理标签
+                        self._set_batch_priorities(qb, thash, all_ids, enable_ids)
+                        qb.remove_torrents_tag(ids=thash, tag=self._transferred_tag)
+
+                        if active_relay_count < self._max_active_relays and not self._disk_paused:
+                            qb.start_torrents(ids=thash)
+                            active_relay_count += 1
+                            status = "downloading"
+                        else:
+                            qb.stop_torrents(ids=thash)
+                            status = "queued"
+
+                        logger.info(
+                            f"{self.LOG_TAG}[{svc_name}] 《{tname}》已完成 {len(completed_ids)}/{len(ordered_vids)} 集，"
+                            f"推进下一批 file_ids={next_batch}（状态={status}）"
+                        )
+                        task.update({
+                            "active_ids": next_batch,
+                            "completed_ids": completed_ids,
+                            "status": status,
+                            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                        state_changed = True
+                    else:
+                        # 全部集数整理完成！
+                        logger.info(
+                            f"{self.LOG_TAG}[{svc_name}] 《{tname}》全部 {len(ordered_vids)} 集已整理入库！"
+                            f"执行收尾动作: {self._after_complete}"
+                        )
+                        # 将所有文件优先级设回 0，避免后续报错
+                        qb.set_files(torrent_hash=thash, file_ids=all_ids, priority=0)
+                        qb.set_torrents_tag(ids=thash, tags=[DONE_TAG])
+                        if RELAY_TAG in tags:
+                            qb.remove_torrents_tag(ids=thash, tag=RELAY_TAG)
+
+                        if self._after_complete == "pause":
+                            qb.stop_torrents(ids=thash)
+                        elif self._after_complete == "delete_torrent":
+                            qb.delete_torrents(delete_file=False, ids=thash)
+                        elif self._after_complete == "delete_all":
+                            qb.delete_torrents(delete_file=True, ids=thash)
+
+                        task.update({
+                            "active_ids": [],
+                            "completed_ids": completed_vids_all(ordered_vids, completed_ids),
+                            "status": "completed",
+                            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                        state_changed = True
+                        self._send_notice(
+                            "qB逐集接力完成",
+                            f"《{tname}》全部 {len(ordered_vids)} 集已逐集下载并整理至网盘，已执行收尾动作：{self._after_complete}。",
+                        )
+                else:
+                    # 尚未整理完成，协调并发队列（仅允许 max_active_relays 个同时下载）
+                    if task.get("status") != "completed":
+                        if active_relay_count < self._max_active_relays and not self._disk_paused:
+                            active_relay_count += 1
+                            if self._auto_resume and tstate in PAUSED_DL_STATES:
+                                qb.start_torrents(ids=thash)
+                                logger.info(f"{self.LOG_TAG}[{svc_name}] 恢复接力种子《{tname}》继续下载")
+                            if task.get("status") != "downloading":
+                                task["status"] = "downloading"
+                                task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                state_changed = True
+                        else:
+                            if tstate in DOWNLOADING_STATES:
+                                qb.stop_torrents(ids=thash)
+                                logger.info(f"{self.LOG_TAG}[{svc_name}] 并发已满，暂缓《{tname}》进入排队")
+                            if task.get("status") != "queued":
+                                task["status"] = "queued"
+                                task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                state_changed = True
+
+        # 清理已从 qB 删除的旧任务记录（保留已完成最近 20 条供面板展示）
+        stale = [
+            h for h, info in relay_tasks.items()
+            if h not in existing_hashes and info.get("status") != "completed"
+        ]
+        for h in stale:
+            relay_tasks.pop(h, None)
+            state_changed = True
+
+        completed_items = [
+            (h, info.get("updated_at", ""))
+            for h, info in relay_tasks.items()
+            if info.get("status") == "completed"
+        ]
+        if len(completed_items) > 20:
+            completed_items.sort(key=lambda x: x[1])
+            for h, _ in completed_items[:-20]:
+                relay_tasks.pop(h, None)
+                state_changed = True
+
+        if state_changed:
+            self.save_data("relay_tasks", relay_tasks)
+
+    # ---- Web UI 配置表单与详情页 ----
+
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        downloader_options = []
+        try:
+            svcs = DownloaderHelper().get_services(type_filter="qbittorrent") or {}
+            downloader_options = [{"title": name, "value": name} for name in svcs.keys()]
+        except Exception:
+            pass
+
+        return [
+            {
+                "component": "VForm",
+                "content": [
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "enabled", "label": "启用插件"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "onlyonce", "label": "立即运行一次"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "notify", "label": "发送通知"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "only_mp_tag", "label": "仅接管MP标签种子"},
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "downloaders",
+                                            "label": "qBittorrent 下载器（留空=全部）",
+                                            "multiple": True,
+                                            "chips": True,
+                                            "clearable": True,
+                                            "items": downloader_options,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "after_complete",
+                                            "label": "全部集数整理完成后动作",
+                                            "items": [
+                                                {"title": "暂停保留种子（最安全）", "value": "pause"},
+                                                {"title": "删除种子（保留本地残留）", "value": "delete_torrent"},
+                                                {"title": "删除种子及残留文件", "value": "delete_all"},
+                                            ],
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "size_threshold_gb",
+                                            "label": "触发接力体积阈值 (GB)",
+                                            "type": "number",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "batch_size",
+                                            "label": "每轮同时下载集数",
+                                            "type": "number",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "max_active_relays",
+                                            "label": "最大并发接力种子数",
+                                            "type": "number",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "interval_minutes",
+                                            "label": "兜底巡检间隔 (分钟)",
+                                            "type": "number",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "min_free_gb",
+                                            "label": "磁盘最低保留空间 (GB, 0禁用)",
+                                            "type": "number",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "disk_check_path",
+                                            "label": "磁盘检测路径（容器内）",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "auto_resume", "label": "空间充足时自动恢复暂停种子"},
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VAlert",
+                                        "props": {
+                                            "type": "info",
+                                            "variant": "tonal",
+                                            "text": "请确保 MoviePilot 目录配置使用「下载器监控」且整理模式为「移动（move）」到 115 网盘。插件会在每集整理完成（打上「已整理」标签）后自动将已整理集置 0 并推进下一集。",
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ], {
+            "enabled": False,
+            "onlyonce": False,
+            "notify": True,
+            "downloaders": [],
+            "interval_minutes": 2,
+            "size_threshold_gb": 20,
+            "batch_size": 1,
+            "max_active_relays": 1,
+            "only_mp_tag": True,
+            "mp_tag": "MOVIEPILOT",
+            "transferred_tag": "已整理",
+            "after_complete": "pause",
+            "auto_resume": True,
+            "min_free_gb": 15,
+            "resume_buffer_gb": 10,
+            "disk_check_path": "/iota/Downloads",
+        }
+
+    def get_page(self) -> List[dict]:
+        relay_tasks: Dict[str, Dict[str, Any]] = self.get_data("relay_tasks") or {}
+        free_gb = self._get_free_disk_gb()
+        disk_text = f"{free_gb} GB" if free_gb is not None else "未知"
+        disk_status = "⚠️ 水位不足已暂停" if self._disk_paused else "✅ 空间正常"
+
+        rows = []
+        status_map = {
+            "downloading": "下载中",
+            "queued": "排队等待",
+            "completed": "已完成",
+        }
+        sorted_tasks = sorted(
+            relay_tasks.values(),
+            key=lambda x: x.get("updated_at", ""),
+            reverse=True,
+        )
+        for item in sorted_tasks:
+            done_cnt = len(item.get("completed_ids") or [])
+            total_cnt = int(item.get("total_videos") or 0)
+            rows.append({
+                "component": "tr",
+                "content": [
+                    {"component": "td", "text": item.get("name", "")},
+                    {"component": "td", "text": f"{done_cnt} / {total_cnt} 集"},
+                    {"component": "td", "text": status_map.get(item.get("status", ""), item.get("status", ""))},
+                    {"component": "td", "text": item.get("updated_at", "")},
+                ],
+            })
+
+        if not rows:
+            rows.append({
+                "component": "tr",
+                "content": [
+                    {"component": "td", "props": {"colspan": 4, "class": "text-center"}, "text": "暂无接力中的大季包任务"}
+                ],
+            })
+
+        return [
+            {
+                "component": "VRow",
+                "content": [
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12},
+                        "content": [
+                            {
+                                "component": "VAlert",
+                                "props": {
+                                    "type": "warning" if self._disk_paused else "success",
+                                    "variant": "tonal",
+                                    "text": f"磁盘状态：{disk_status} ｜ 路径 {self._disk_check_path} 剩余可用：{disk_text}（阈值 {self._min_free_gb} GB）",
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12},
+                        "content": [
+                            {
+                                "component": "VTable",
+                                "props": {"hover": True},
+                                "content": [
+                                    {
+                                        "component": "thead",
+                                        "content": [
+                                            {
+                                                "component": "tr",
+                                                "content": [
+                                                    {"component": "th", "text": "种子名称"},
+                                                    {"component": "th", "text": "接力进度"},
+                                                    {"component": "th", "text": "状态"},
+                                                    {"component": "th", "text": "更新时间"},
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {"component": "tbody", "content": rows},
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ]
+
+
+def completed_vids_all(ordered: List[int], completed: List[int]) -> List[int]:
+    merged = list(completed)
+    for vid in ordered:
+        if vid not in merged:
+            merged.append(vid)
+    return merged
