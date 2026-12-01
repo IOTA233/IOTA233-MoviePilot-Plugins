@@ -7,24 +7,27 @@ qB逐集接力下载插件（MoviePilot V3）。
    - 先将该集（及字幕）优先级改回 0；
    - 精准删除该集在本地磁盘上的文件以立刻释放空间；
    - 移除「已整理」标签并勾选下一集继续下载；
-3. 低速/死种自动轮换：当前活跃接力种子持续低于速度阈值超过设定分钟数时，自动让位排到队尾并立即切换下一个种子；
-4. 可选清理非接力小包（单部电影/小剧集整理入库后自动删种及本地文件）；
-5. 内置磁盘水位保护，低水位暂停下载同时仍继续清理已整理文件实现空间自愈。
+3. 低速自动轮换：当前活跃接力种子持续低于速度阈值超过设定分钟数时，自动让位排到队尾并立即切换下一个种子；
+4. 死种自动换源重下：累计低速/死种超过死种超时后，自动搜索同剧同季且做种数更高的健康新源，确认新种推送成功后再删除旧死种；
+5. 可选清理非接力小包，内置磁盘水位保护（低水位仍继续清理已整理文件实现空间自愈）。
 """
 
 import os
 import re
 import shutil
+import sqlite3
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import requests
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.schemas import ServiceInfo
 from app.schemas.types import EventType, NotificationType
+from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
@@ -72,13 +75,17 @@ def _format_speed(kbps: Optional[float]) -> str:
     return f"{kbps:.0f} KB/s"
 
 
+def _norm_title(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (title or "").lower())
+
+
 class QbRelay(_PluginBase):
     """qBittorrent 逐集接力下载插件（MoviePilot V3）。"""
 
     plugin_name = "qB逐集接力下载"
-    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，支持低速/死种自动轮换、小包自动清理与磁盘水位保护。"
+    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，支持低速自动轮换、死种自动换源重下、小包自动清理与磁盘水位保护。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
     project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
@@ -109,6 +116,9 @@ class QbRelay(_PluginBase):
     _disk_check_path: str = "/iota/Downloads"
     _stall_speed_kb: float = 200.0
     _stall_timeout_minutes: int = 10
+    _dead_replace_enabled: bool = True
+    _dead_timeout_minutes: int = 60
+    _dead_max_retries: int = 2
 
     _lock = threading.Lock()
     _debounce_timer: Optional[threading.Timer] = None
@@ -139,6 +149,9 @@ class QbRelay(_PluginBase):
             self._disk_check_path = (config.get("disk_check_path") or "/iota/Downloads").strip()
             self._stall_speed_kb = max(0.0, float(config.get("stall_speed_kb") if config.get("stall_speed_kb") is not None else 200.0))
             self._stall_timeout_minutes = max(1, int(config.get("stall_timeout_minutes") or 10))
+            self._dead_replace_enabled = bool(config.get("dead_replace_enabled", True))
+            self._dead_timeout_minutes = max(10, int(config.get("dead_timeout_minutes") or 60))
+            self._dead_max_retries = max(1, int(config.get("dead_max_retries") or 2))
 
         if self._onlyonce:
             logger.info(f"{self.LOG_TAG}收到立即运行指令，开始执行一次巡检")
@@ -169,6 +182,9 @@ class QbRelay(_PluginBase):
             "disk_check_path": self._disk_check_path,
             "stall_speed_kb": self._stall_speed_kb,
             "stall_timeout_minutes": self._stall_timeout_minutes,
+            "dead_replace_enabled": self._dead_replace_enabled,
+            "dead_timeout_minutes": self._dead_timeout_minutes,
+            "dead_max_retries": self._dead_max_retries,
         }
 
     def get_state(self) -> bool:
@@ -229,7 +245,7 @@ class QbRelay(_PluginBase):
         self._debounce_timer = timer
         timer.start()
 
-    # ---- 下载器、路径映射与磁盘工具 ----
+    # ---- 下载器、路径映射、磁盘与死种换源工具 ----
 
     def _get_qb_services(self) -> Dict[str, ServiceInfo]:
         try:
@@ -300,6 +316,179 @@ class QbRelay(_PluginBase):
 
         return deleted_count, freed_bytes
 
+    def _lookup_download_history(self, download_hash: str) -> Optional[Dict[str, Any]]:
+        """从 MoviePilot 本地 SQLite 查询原种子的媒体信息（只读）。"""
+        db_path = Path(settings.CONFIG_PATH) / "user.db"
+        if not db_path.exists():
+            return None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT title, year, seasons, media_id, media_source, type, torrent_name "
+                "FROM downloadhistory WHERE download_hash = ? ORDER BY id DESC LIMIT 1",
+                (download_hash,),
+            )
+            row = cur.fetchone()
+            conn.close()
+            if not row:
+                return None
+            return {
+                "title": row[0] or "",
+                "year": row[1] or "",
+                "seasons": row[2] or "",
+                "media_id": str(row[3] or ""),
+                "media_source": row[4] or "tmdb",
+                "type": row[5] or "电视剧",
+                "torrent_name": row[6] or "",
+            }
+        except Exception as err:
+            logger.warning(f"{self.LOG_TAG}查询 downloadhistory 失败 ({download_hash}): {err}")
+            return None
+
+    def _try_replace_dead_torrent(
+        self,
+        svc_name: str,
+        qb: Any,
+        thash: str,
+        tname: str,
+        tsize: int,
+    ) -> bool:
+        """
+        尝试为死种自动搜索同剧同季的高做种新源并推送下载。
+        只有在新种确认推送成功后，才删除旧死种；返回 True 表示已成功换源。
+        """
+        hist = self._lookup_download_history(thash)
+        if not hist or not hist.get("media_id"):
+            logger.warning(f"{self.LOG_TAG}《{tname}》未在下载历史找到 TMDB 媒体信息，跳过自动换源")
+            return False
+
+        media_key = f"{hist[media_source]}:{hist[media_id]}:{hist[seasons]}"
+        replace_hist: Dict[str, Dict[str, Any]] = self.get_data("dead_replace_history") or {}
+        rec = replace_hist.get(media_key) or {"count": 0, "bad_titles": [], "last_try": 0.0}
+
+        now_ts = time.time()
+        # 冷却保护：同一部剧至少间隔 30 分钟才允许再次搜站换源
+        if now_ts - float(rec.get("last_try") or 0.0) < 1800:
+            return False
+
+        if int(rec.get("count") or 0) >= self._dead_max_retries:
+            logger.warning(
+                f"{self.LOG_TAG}《{hist[title]} {hist[seasons]}》已达到最大自动换源次数 ({self._dead_max_retries})，不再自动换源"
+            )
+            return False
+
+        bad_norms = set(rec.get("bad_titles") or [])
+        bad_norms.add(_norm_title(tname))
+        if hist.get("torrent_name"):
+            bad_norms.add(_norm_title(hist["torrent_name"]))
+
+        rec["bad_titles"] = list(bad_norms)
+        rec["last_try"] = now_ts
+        replace_hist[media_key] = rec
+        self.save_data("dead_replace_history", replace_hist)
+
+        port = getattr(settings, "PORT", 3001) or 3001
+        api_token = getattr(settings, "API_TOKEN", "") or ""
+        if not api_token:
+            logger.warning(f"{self.LOG_TAG}未读取到 API_TOKEN，无法调用本地换源接口")
+            return False
+
+        base = f"http://127.0.0.1:{port}/api/v1"
+        params = {"apikey": api_token}
+
+        try:
+            # 1. 拉取媒体信息
+            mr = requests.get(
+                f"{base}/media/{hist[media_id]}",
+                params={**params, "media_source": hist["media_source"], "type_name": hist["type"]},
+                timeout=25,
+            )
+            mresp = mr.json()
+            media_info = mresp.get("data", mresp) if isinstance(mresp, dict) else mresp
+            if not isinstance(media_info, dict) or not media_info.get("title"):
+                logger.warning(f"{self.LOG_TAG}获取媒体信息失败 ({media_key})")
+                return False
+
+            # 2. 构造搜索关键词（尽量保持原分辨率，优先 2160p）
+            want_4k = ("2160p" in tname.lower()) or ("4k" in tname.lower())
+            season_str = hist.get("seasons") or ""
+            kw_parts = [media_info.get("original_title") or hist["title"]]
+            if season_str:
+                kw_parts.append(season_str)
+            if want_4k:
+                kw_parts.append("2160p")
+            keyword = " ".join(p for p in kw_parts if p)
+
+            logger.info(f"{self.LOG_TAG}《{tname}》触发死种换源，开始搜索新种：{keyword}")
+            sr = requests.get(f"{base}/search/title", params={**params, "keyword": keyword}, timeout=90)
+            sresp = sr.json()
+            items = sresp.get("data", sresp) if isinstance(sresp, dict) else sresp
+            if not isinstance(items, list) or not items:
+                logger.warning(f"{self.LOG_TAG}死种换源未搜索到结果：{keyword}")
+                return False
+
+            # 3. 筛选健康整季包（排除已知死种，要求 seeders >= 1，优先匹配季号与分辨率、按做种数降序）
+            min_pack_bytes = max(int(10 * (1024 ** 3)), int(tsize * 0.4))
+            candidates = []
+            for it in items:
+                ti = it.get("torrent_info") or {}
+                title = str(ti.get("title") or "")
+                if not title or _norm_title(title) in bad_norms:
+                    continue
+                seeders = int(ti.get("seeders") or 0)
+                size_b = int(ti.get("size") or 0)
+                if seeders < 1 or size_b < min_pack_bytes:
+                    continue
+                if season_str and season_str.lower() not in title.lower():
+                    continue
+                is_4k = ("2160p" in title.lower()) or ("4k" in title.lower())
+                res_match = 0 if (is_4k == want_4k) else 1
+                candidates.append((res_match, -seeders, -size_b, ti))
+
+            if not candidates:
+                logger.warning(f"{self.LOG_TAG}《{tname}》未找到有做种人的可用替代季包，暂保留原种")
+                return False
+
+            candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+            best_ti = candidates[0][3]
+            best_title = best_ti.get("title") or ""
+            best_site = best_ti.get("site_name") or ""
+            best_seeders = int(best_ti.get("seeders") or 0)
+
+            # 4. 推送新种下载
+            dl_res = requests.post(
+                f"{base}/download/",
+                params=params,
+                json={"media_in": media_info, "torrent_in": best_ti},
+                timeout=30,
+            )
+            dl_body = dl_res.json() if dl_res.status_code == 200 else {}
+            new_dl_id = (dl_body.get("data") or {}).get("download_id") if isinstance(dl_body, dict) else None
+            if not dl_body.get("success") or not new_dl_id:
+                logger.warning(f"{self.LOG_TAG}死种换源推送新种失败: {dl_res.status_code} {dl_res.text[:160]}")
+                return False
+
+            # 5. 新种确认推送成功后，再删除旧死种并释放残留碎片
+            qb.delete_torrents(delete_file=True, ids=thash)
+            rec["count"] = int(rec.get("count") or 0) + 1
+            replace_hist[media_key] = rec
+            self.save_data("dead_replace_history", replace_hist)
+
+            logger.info(
+                f"{self.LOG_TAG}[{svc_name}] 死种换源成功！已删除死种《{tname}》，"
+                f"切换新源：[{best_site}] {best_title}（做种数={best_seeders}，新hash={new_dl_id}）"
+            )
+            self._send_notice(
+                "qB逐集接力：死种已自动换源",
+                f"原种子《{tname}》持续低速/无种超过 {self._dead_timeout_minutes} 分钟，已自动删除并切换新源：\n"
+                f"[{best_site}] {best_title}（做种数：{best_seeders}）",
+            )
+            return True
+        except Exception as err:
+            logger.error(f"{self.LOG_TAG}死种自动换源异常 ({tname}): {err}")
+            return False
+
     def _send_notice(self, title: str, text: str):
         if not self._notify:
             return
@@ -364,7 +553,7 @@ class QbRelay(_PluginBase):
             ok = qb.set_files(torrent_hash=torrent_hash, file_ids=enable_ids, priority=1) and ok
         return ok
 
-    # ---- 核心巡检逻辑（两阶段：状态更新与清理 → 并发与低速轮换调度） ----
+    # ---- 核心巡检逻辑 ----
 
     def run_relay_check(self):
         if not self._enabled:
@@ -423,7 +612,6 @@ class QbRelay(_PluginBase):
         relay_tasks: Dict[str, Dict[str, Any]] = self.get_data("relay_tasks") or {}
         state_changed = False
         existing_hashes: Set[str] = set()
-        # 收集所有待调度的活跃/排队接力项：(svc_name, qb, torrent_obj, thash)
         pending_schedule: List[Tuple[str, Any, Any, str]] = []
 
         # ---- 第一阶段：新季包接管、已整理推进/清理、小包清理 ----
@@ -441,7 +629,6 @@ class QbRelay(_PluginBase):
                 existing_hashes.add(thash)
 
                 tname = str(getattr(t, "name", thash))
-                tstate = str(getattr(t, "state", ""))
                 tsize = int(getattr(t, "size", 0) or 0)
                 tprogress = float(getattr(t, "progress", 0) or 0)
                 tdlspeed_kbps = round(float(getattr(t, "dlspeed", 0) or 0) / 1024.0, 1)
@@ -454,11 +641,9 @@ class QbRelay(_PluginBase):
                 if self._only_mp_tag and self._mp_tag and self._mp_tag not in tags:
                     continue
 
-                # 情况 A：尚未在接力队列中的种子
                 if thash not in relay_tasks:
                     threshold_bytes = int(self._size_threshold_gb * (1024 ** 3))
 
-                    # 小包/单文件整理后自动清理
                     if (
                         self._clean_small_torrents
                         and RELAY_TAG not in tags
@@ -509,6 +694,8 @@ class QbRelay(_PluginBase):
                         "completed_ids": [],
                         "status": "queued",
                         "low_speed_since": None,
+                        "total_low_speed_sec": 0.0,
+                        "last_low_check_ts": None,
                         "demoted_at": 0.0,
                         "last_speed_kbps": tdlspeed_kbps,
                         "updated_at": now_str,
@@ -517,7 +704,6 @@ class QbRelay(_PluginBase):
                     pending_schedule.append((svc_name, qb, t, thash))
                     continue
 
-                # 情况 B：已在接力队列中的种子
                 task = relay_tasks[thash]
                 if task.get("status") == "completed":
                     continue
@@ -527,7 +713,6 @@ class QbRelay(_PluginBase):
                 active_ids = list(task.get("active_ids") or [])
                 completed_ids = list(task.get("completed_ids") or [])
 
-                # 已由 MP 整理完成（带已整理标签）
                 if self._transferred_tag and self._transferred_tag in tags:
                     files = qb.get_files(tid=thash)
                     if not files:
@@ -560,6 +745,8 @@ class QbRelay(_PluginBase):
                             "active_ids": next_batch,
                             "completed_ids": completed_ids,
                             "low_speed_since": None,
+                            "total_low_speed_sec": 0.0,
+                            "last_low_check_ts": None,
                             "updated_at": now_str,
                         })
                         state_changed = True
@@ -588,6 +775,8 @@ class QbRelay(_PluginBase):
                             "completed_ids": _completed_vids_all(ordered_vids, completed_ids),
                             "status": "completed",
                             "low_speed_since": None,
+                            "total_low_speed_sec": 0.0,
+                            "last_low_check_ts": None,
                             "last_speed_kbps": 0.0,
                             "updated_at": now_str,
                         })
@@ -599,44 +788,75 @@ class QbRelay(_PluginBase):
                 else:
                     pending_schedule.append((svc_name, qb, t, thash))
 
-        # ---- 第二阶段：低速/死种判定 + 并发队列调度 ----
+        # ---- 第二阶段：低速轮换 + 死种自动换源 + 并发队列调度 ----
         if not self._disk_paused and pending_schedule:
+            replaced_hashes: Set[str] = set()
             has_waiting_candidates = len(pending_schedule) > self._max_active_relays
 
-            # 2.1 检查当前正在下载中的接力种子是否持续低速超时
-            if self._stall_speed_kb > 0 and has_waiting_candidates:
-                timeout_sec = self._stall_timeout_minutes * 60
-                for svc_name, qb, t, thash in pending_schedule:
+            if self._stall_speed_kb > 0:
+                stall_sec = self._stall_timeout_minutes * 60
+                dead_sec = self._dead_timeout_minutes * 60
+
+                for svc_name, qb, t, thash in list(pending_schedule):
                     task = relay_tasks[thash]
                     tstate = str(getattr(t, "state", ""))
                     tprogress = float(getattr(t, "progress", 0) or 0)
+                    tsize = int(getattr(t, "size", 0) or 0)
+                    tname = str(getattr(t, "name", thash))
                     speed_kbps = float(task.get("last_speed_kbps") or 0.0)
 
-                    # 只对正在下载且尚未下完当前集的活跃接力种做低速检测
                     if task.get("status") == "downloading" and tstate in DOWNLOADING_STATES and tprogress < 0.999:
                         if speed_kbps < self._stall_speed_kb:
                             since = task.get("low_speed_since")
+                            last_chk = task.get("last_low_check_ts")
                             if not since:
                                 task["low_speed_since"] = now_ts
+                                task["last_low_check_ts"] = now_ts
                                 state_changed = True
-                            elif (now_ts - float(since)) >= timeout_sec:
-                                logger.warning(
-                                    f"{self.LOG_TAG}[{svc_name}] 《{task.get('name')}》持续低速"
-                                    f"（当前 {_format_speed(speed_kbps)} < {self._stall_speed_kb:.0f} KB/s，已持续 {self._stall_timeout_minutes} 分钟），"
-                                    f"暂缓让位并切换队列中其他种子"
-                                )
-                                qb.stop_torrents(ids=thash)
-                                task["status"] = "demoted"
-                                task["demoted_at"] = now_ts
-                                task["low_speed_since"] = None
-                                task["updated_at"] = now_str
-                                state_changed = True
-                        else:
-                            if task.get("low_speed_since") is not None:
-                                task["low_speed_since"] = None
+                            else:
+                                delta = max(0.0, min(600.0, now_ts - float(last_chk or since)))
+                                task["total_low_speed_sec"] = float(task.get("total_low_speed_sec") or 0.0) + delta
+                                task["last_low_check_ts"] = now_ts
                                 state_changed = True
 
-            # 2.2 按优先级排序：未让位优先 > 最早让位 > 已在下载 > 添加时间
+                                # 优先检查是否达到「死种自动换源」阈值
+                                if (
+                                    self._dead_replace_enabled
+                                    and task["total_low_speed_sec"] >= dead_sec
+                                ):
+                                    if self._try_replace_dead_torrent(svc_name, qb, thash, tname, tsize):
+                                        replaced_hashes.add(thash)
+                                        relay_tasks.pop(thash, None)
+                                        state_changed = True
+                                        continue
+
+                                # 其次检查「低速让位轮换」
+                                if has_waiting_candidates and (now_ts - float(since)) >= stall_sec:
+                                    logger.warning(
+                                        f"{self.LOG_TAG}[{svc_name}] 《{tname}》持续低速"
+                                        f"（当前 {_format_speed(speed_kbps)} < {self._stall_speed_kb:.0f} KB/s，"
+                                        f"本次持续 {self._stall_timeout_minutes} 分钟，累计 {task[total_low_speed_sec] / 60:.0f} 分钟），"
+                                        f"暂缓让位并切换队列中其他种子"
+                                    )
+                                    qb.stop_torrents(ids=thash)
+                                    task["status"] = "demoted"
+                                    task["demoted_at"] = now_ts
+                                    task["low_speed_since"] = None
+                                    task["last_low_check_ts"] = None
+                                    task["updated_at"] = now_str
+                                    state_changed = True
+                        else:
+                            # 速度恢复正常，清零低速计数
+                            if task.get("low_speed_since") is not None or float(task.get("total_low_speed_sec") or 0.0) > 0:
+                                task["low_speed_since"] = None
+                                task["total_low_speed_sec"] = 0.0
+                                task["last_low_check_ts"] = None
+                                state_changed = True
+
+            if replaced_hashes:
+                pending_schedule = [x for x in pending_schedule if x[3] not in replaced_hashes]
+
+            # 按优先级排序：未让位优先 > 最早让位 > 已在下载 > 添加时间
             def _sched_sort_key(item: Tuple[str, Any, Any, str]) -> Tuple[int, float, int, int]:
                 _, _, tor, h = item
                 tk = relay_tasks[h]
@@ -648,7 +868,6 @@ class QbRelay(_PluginBase):
 
             pending_schedule.sort(key=_sched_sort_key)
 
-            # 2.3 分配 max_active_relays 个活跃名额
             for idx, (svc_name, qb, t, thash) in enumerate(pending_schedule):
                 task = relay_tasks[thash]
                 tstate = str(getattr(t, "state", ""))
@@ -661,6 +880,7 @@ class QbRelay(_PluginBase):
                     if task.get("status") != "downloading":
                         task["status"] = "downloading"
                         task["low_speed_since"] = None
+                        task["last_low_check_ts"] = None
                         task["updated_at"] = now_str
                         state_changed = True
                 else:
@@ -670,10 +890,11 @@ class QbRelay(_PluginBase):
                     if task.get("status") not in ("queued", "demoted"):
                         task["status"] = "queued"
                         task["low_speed_since"] = None
+                        task["last_low_check_ts"] = None
                         task["updated_at"] = now_str
                         state_changed = True
 
-        # 清理已从 qB 删除的旧任务记录（保留已完成最近 20 条供面板展示）
+        # 清理已从 qB 删除的旧任务记录
         stale = [
             h for h, info in relay_tasks.items()
             if h not in existing_hashes and info.get("status") != "completed"
@@ -748,39 +969,52 @@ class QbRelay(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VSwitch",
                                         "props": {
                                             "model": "delete_transferred_files",
-                                            "label": "单集整理后删除本地文件（copy模式必开）",
+                                            "label": "单集整理后删本地（copy必开）",
                                         },
                                     }
                                 ],
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VSwitch",
                                         "props": {
                                             "model": "clean_small_torrents",
-                                            "label": "小包/单部电影整理后自动删种及文件",
+                                            "label": "小包整理后自动删种及文件",
                                         },
                                     }
                                 ],
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "dead_replace_enabled",
+                                            "label": "死种自动换源重下",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VSwitch",
                                         "props": {
                                             "model": "auto_resume",
-                                            "label": "空间充足时自动恢复暂停种子",
+                                            "label": "空间充足自动恢复暂停种子",
                                         },
                                     }
                                 ],
@@ -881,7 +1115,7 @@ class QbRelay(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {"model": "stall_speed_kb", "label": "低速轮换阈值 (KB/s, 0禁用)", "type": "number"},
+                                        "props": {"model": "stall_speed_kb", "label": "低速阈值 (KB/s, 0禁用)", "type": "number"},
                                     }
                                 ],
                             },
@@ -891,13 +1125,38 @@ class QbRelay(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {"model": "stall_timeout_minutes", "label": "持续低速超时 (分钟)", "type": "number"},
+                                        "props": {"model": "stall_timeout_minutes", "label": "低速让位超时 (分钟)", "type": "number"},
                                     }
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {"model": "dead_timeout_minutes", "label": "死种换源累计超时 (分钟)", "type": "number"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {"model": "dead_max_retries", "label": "单剧最多自动换源次数", "type": "number"},
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -907,11 +1166,11 @@ class QbRelay(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {"model": "path_mapping", "label": "qB→容器路径映射"},
+                                        "props": {"model": "path_mapping", "label": "qB→容器路径映射（如 /home/iota:/iota）"},
                                     }
                                 ],
                             },
@@ -929,7 +1188,7 @@ class QbRelay(_PluginBase):
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
-                                            "text": "请将 MoviePilot 目录配置设为「下载器监控」+「复制 (copy)」模式。活跃接力种子若持续低于「低速轮换阈值」超过「持续低速超时」，会自动让位排到队尾并立即切换其他种子下载。",
+                                            "text": "低速让位（默认10分钟）会先暂缓并切换其他种子；若累计低速超过死种换源超时（默认60分钟），插件会自动搜索同剧同季且做种数≥1的新源，确认推送成功后再删除旧死种。",
                                         },
                                     }
                                 ],
@@ -960,6 +1219,9 @@ class QbRelay(_PluginBase):
             "disk_check_path": "/iota/Downloads",
             "stall_speed_kb": 200,
             "stall_timeout_minutes": 10,
+            "dead_replace_enabled": True,
+            "dead_timeout_minutes": 60,
+            "dead_max_retries": 2,
         }
 
     def get_page(self) -> List[dict]:
@@ -985,13 +1247,17 @@ class QbRelay(_PluginBase):
             total_cnt = int(item.get("total_videos") or 0)
             st = item.get("status", "")
             speed_str = _format_speed(item.get("last_speed_kbps")) if st == "downloading" else "-"
+            low_min = int(float(item.get("total_low_speed_sec") or 0) // 60)
+            st_label = status_map.get(st, st)
+            if low_min > 0 and st != "completed":
+                st_label = f"{st_label} (低速累计 {low_min}m)"
             rows.append({
                 "component": "tr",
                 "content": [
                     {"component": "td", "text": item.get("name", "")},
                     {"component": "td", "text": f"{done_cnt} / {total_cnt} 集"},
                     {"component": "td", "text": speed_str},
-                    {"component": "td", "text": status_map.get(st, st)},
+                    {"component": "td", "text": st_label},
                     {"component": "td", "text": item.get("updated_at", "")},
                 ],
             })
@@ -1017,7 +1283,11 @@ class QbRelay(_PluginBase):
                                 "props": {
                                     "type": "warning" if self._disk_paused else "success",
                                     "variant": "tonal",
-                                    "text": f"磁盘状态：{disk_status} ｜ 路径 {self._disk_check_path} 剩余可用：{disk_text}（阈值 {self._min_free_gb} GB ｜ 低速轮换 <{self._stall_speed_kb:.0f} KB/s 持续 {self._stall_timeout_minutes} 分钟）",
+                                    "text": (
+                                        f"磁盘状态：{disk_status} ｜ 剩余可用：{disk_text}（阈值 {self._min_free_gb} GB）"
+                                        f" ｜ 低速让位：<{self._stall_speed_kb:.0f} KB/s 持续 {self._stall_timeout_minutes}m"
+                                        f" ｜ 死种换源：{开启 if self._dead_replace_enabled else 关闭}（累计 {self._dead_timeout_minutes}m）"
+                                    ),
                                 },
                             }
                         ],
