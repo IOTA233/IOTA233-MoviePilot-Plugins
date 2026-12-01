@@ -85,7 +85,7 @@ class QbRelay(_PluginBase):
     plugin_name = "qB逐集接力下载"
     plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，支持低速自动轮换、死种自动换源重下、小包自动清理与磁盘水位保护。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
     project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
@@ -123,7 +123,7 @@ class QbRelay(_PluginBase):
     _lock = threading.Lock()
     _debounce_timer: Optional[threading.Timer] = None
     _disk_paused: bool = False
-    _last_disk_alert_ts: float = 0.0
+    _disk_alert_sent: bool = False
 
     def init_plugin(self, config: dict = None):
         self.stop_service()
@@ -597,8 +597,8 @@ class QbRelay(_PluginBase):
                         qb.stop_torrents(ids=dl_hashes)
                         logger.info(f"{self.LOG_TAG}[{svc_name}] 已暂停 {len(dl_hashes)} 个下载中任务")
                 self._disk_paused = True
-                if now_ts - self._last_disk_alert_ts > 1800:
-                    self._last_disk_alert_ts = now_ts
+                if not self._disk_alert_sent:
+                    self._disk_alert_sent = True
                     self._send_notice(
                         "qB逐集接力：磁盘空间不足已暂停",
                         f"检测路径 {self._disk_check_path} 剩余 {free_gb} GB（低于 {self._min_free_gb} GB），"
@@ -607,6 +607,7 @@ class QbRelay(_PluginBase):
             elif self._disk_paused and free_gb >= (self._min_free_gb + self._resume_buffer_gb):
                 logger.info(f"{self.LOG_TAG}磁盘剩余空间已恢复至 {free_gb}GB，解除水位暂停状态")
                 self._disk_paused = False
+                self._disk_alert_sent = False
 
         # 2. 读取持久化状态
         relay_tasks: Dict[str, Dict[str, Any]] = self.get_data("relay_tasks") or {}
@@ -874,6 +875,27 @@ class QbRelay(_PluginBase):
                 tname = str(getattr(t, "name", thash))
 
                 if idx < self._max_active_relays:
+                    # 防优先级漂移：确保未达 95% 进度的非当前批次文件不会被意外勾选
+                    try:
+                        cur_files = qb.get_files(tid=thash) or []
+                        if cur_files:
+                            _, v2s, _ = self._extract_video_and_sub_map(cur_files)
+                            allowed_ids = set(task.get("active_ids") or [])
+                            for vid in list(allowed_ids):
+                                allowed_ids.update(v2s.get(vid, []))
+                            drift_ids = []
+                            for f_idx, f_obj in enumerate(cur_files):
+                                fid = int(getattr(f_obj, "index", f_obj.get("index", f_idx) if isinstance(f_obj, dict) else f_idx))
+                                prio = int(getattr(f_obj, "priority", f_obj.get("priority", 0) if isinstance(f_obj, dict) else 0))
+                                fprog = float(getattr(f_obj, "progress", f_obj.get("progress", 0) if isinstance(f_obj, dict) else 0))
+                                if prio > 0 and fid not in allowed_ids and fprog < 0.95:
+                                    drift_ids.append(fid)
+                            if drift_ids:
+                                qb.set_files(torrent_hash=thash, file_ids=drift_ids, priority=0)
+                                logger.warning(f"{self.LOG_TAG}[{svc_name}] 检测到《{tname}》优先级漂移，已将多余文件 {drift_ids} 重置为不下载")
+                    except Exception as err:
+                        logger.debug(f"{self.LOG_TAG}防优先级漂移检查跳过 ({tname}): {err}")
+
                     if self._auto_resume and tstate in PAUSED_DL_STATES:
                         qb.start_torrents(ids=thash)
                         logger.info(f"{self.LOG_TAG}[{svc_name}] 启动/轮换接力种子《{tname}》开始下载")
