@@ -7,8 +7,9 @@ qB逐集接力下载插件（MoviePilot V3）。
    - 先将该集（及字幕）优先级改回 0；
    - 精准删除该集在本地磁盘上的文件以立刻释放空间；
    - 移除「已整理」标签并勾选下一集继续下载；
-3. 可选清理非接力小包（单部电影/小剧集整理入库后自动删种及本地文件）；
-4. 支持控制同时活跃的接力种子数（默认 1 个）与内置磁盘水位保护，防止小盘爆盘。
+3. 低速/死种自动轮换：当前活跃接力种子持续低于速度阈值超过设定分钟数时，自动让位排到队尾并立即切换下一个种子；
+4. 可选清理非接力小包（单部电影/小剧集整理入库后自动删种及本地文件）；
+5. 内置磁盘水位保护，低水位暂停下载同时仍继续清理已整理文件实现空间自愈。
 """
 
 import os
@@ -63,13 +64,21 @@ def _completed_vids_all(ordered: List[int], completed: List[int]) -> List[int]:
     return merged
 
 
+def _format_speed(kbps: Optional[float]) -> str:
+    if kbps is None or kbps < 0:
+        return "-"
+    if kbps >= 1024:
+        return f"{kbps / 1024:.2f} MB/s"
+    return f"{kbps:.0f} KB/s"
+
+
 class QbRelay(_PluginBase):
     """qBittorrent 逐集接力下载插件（MoviePilot V3）。"""
 
     plugin_name = "qB逐集接力下载"
-    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，可选自动清理小包，内置磁盘水位保护。"
+    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，支持低速/死种自动轮换、小包自动清理与磁盘水位保护。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
     project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
@@ -98,6 +107,8 @@ class QbRelay(_PluginBase):
     _min_free_gb: float = 15.0
     _resume_buffer_gb: float = 10.0
     _disk_check_path: str = "/iota/Downloads"
+    _stall_speed_kb: float = 200.0
+    _stall_timeout_minutes: int = 10
 
     _lock = threading.Lock()
     _debounce_timer: Optional[threading.Timer] = None
@@ -126,6 +137,8 @@ class QbRelay(_PluginBase):
             self._min_free_gb = max(0.0, float(config.get("min_free_gb") if config.get("min_free_gb") is not None else 15.0))
             self._resume_buffer_gb = max(5.0, float(config.get("resume_buffer_gb") or 10.0))
             self._disk_check_path = (config.get("disk_check_path") or "/iota/Downloads").strip()
+            self._stall_speed_kb = max(0.0, float(config.get("stall_speed_kb") if config.get("stall_speed_kb") is not None else 200.0))
+            self._stall_timeout_minutes = max(1, int(config.get("stall_timeout_minutes") or 10))
 
         if self._onlyonce:
             logger.info(f"{self.LOG_TAG}收到立即运行指令，开始执行一次巡检")
@@ -154,6 +167,8 @@ class QbRelay(_PluginBase):
             "min_free_gb": self._min_free_gb,
             "resume_buffer_gb": self._resume_buffer_gb,
             "disk_check_path": self._disk_check_path,
+            "stall_speed_kb": self._stall_speed_kb,
+            "stall_timeout_minutes": self._stall_timeout_minutes,
         }
 
     def get_state(self) -> bool:
@@ -238,7 +253,6 @@ class QbRelay(_PluginBase):
             return None
 
     def _map_qb_path_to_local(self, qb_path: str) -> str:
-        """将 qB 报告的宿主机路径映射为 MP 容器内可访问路径（支持多行 src:dst）。"""
         if not qb_path:
             return qb_path
         norm = qb_path.rstrip("/")
@@ -255,9 +269,6 @@ class QbRelay(_PluginBase):
         return qb_path
 
     def _delete_local_files(self, save_path: str, files: List[Any], target_ids: Set[int]) -> Tuple[int, int]:
-        """
-        删除已整理批次对应的本地文件，返回 (成功删除文件数, 释放字节数)。
-        """
         if not self._delete_transferred_files or not save_path or not target_ids:
             return 0, 0
 
@@ -273,7 +284,6 @@ class QbRelay(_PluginBase):
             if not rel_name:
                 continue
 
-            # 尝试主文件路径与可能的 .!qB 残留
             for candidate_rel in (rel_name, f"{rel_name}.!qB"):
                 full_path = mapped_save / candidate_rel
                 try:
@@ -306,12 +316,6 @@ class QbRelay(_PluginBase):
 
     @staticmethod
     def _extract_video_and_sub_map(files: List[Any]) -> Tuple[List[int], Dict[int, List[int]], List[int]]:
-        """
-        返回:
-          - ordered_video_ids: 按自然顺序排列的视频文件 index 列表
-          - video_to_subs: 每个视频 index 对应的同主名外挂字幕 index 列表
-          - all_file_ids: 全部文件 index 列表
-        """
         all_ids: List[int] = []
         videos: List[Tuple[str, int]] = []
         subtitles: List[Tuple[Path, int]] = []
@@ -360,7 +364,7 @@ class QbRelay(_PluginBase):
             ok = qb.set_files(torrent_hash=torrent_hash, file_ids=enable_ids, priority=1) and ok
         return ok
 
-    # ---- 核心巡检逻辑 ----
+    # ---- 核心巡检逻辑（两阶段：状态更新与清理 → 并发与低速轮换调度） ----
 
     def run_relay_check(self):
         if not self._enabled:
@@ -381,7 +385,10 @@ class QbRelay(_PluginBase):
             logger.debug(f"{self.LOG_TAG}未找到可用的 qBittorrent 下载器实例")
             return
 
-        # 1. 磁盘水位检查
+        now_ts = time.time()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # 1. 磁盘水位检查（低水位仅暂停下载，不提前 return，允许继续清理已整理文件自愈）
         free_gb = self._get_free_disk_gb()
         if self._min_free_gb > 0 and free_gb is not None:
             if free_gb < self._min_free_gb:
@@ -401,7 +408,6 @@ class QbRelay(_PluginBase):
                         qb.stop_torrents(ids=dl_hashes)
                         logger.info(f"{self.LOG_TAG}[{svc_name}] 已暂停 {len(dl_hashes)} 个下载中任务")
                 self._disk_paused = True
-                now_ts = time.time()
                 if now_ts - self._last_disk_alert_ts > 1800:
                     self._last_disk_alert_ts = now_ts
                     self._send_notice(
@@ -409,7 +415,6 @@ class QbRelay(_PluginBase):
                         f"检测路径 {self._disk_check_path} 剩余 {free_gb} GB（低于 {self._min_free_gb} GB），"
                         f"已自动暂停下载任务（仍继续清理已整理文件以释放空间），待恢复至 {self._min_free_gb + self._resume_buffer_gb:.1f} GB 后自动恢复。",
                     )
-                # 注意：此处不提前 return，允许继续执行已整理小包/已整理单集的本地清理以自愈释放空间
             elif self._disk_paused and free_gb >= (self._min_free_gb + self._resume_buffer_gb):
                 logger.info(f"{self.LOG_TAG}磁盘剩余空间已恢复至 {free_gb}GB，解除水位暂停状态")
                 self._disk_paused = False
@@ -418,8 +423,10 @@ class QbRelay(_PluginBase):
         relay_tasks: Dict[str, Dict[str, Any]] = self.get_data("relay_tasks") or {}
         state_changed = False
         existing_hashes: Set[str] = set()
-        active_relay_count = 0
+        # 收集所有待调度的活跃/排队接力项：(svc_name, qb, torrent_obj, thash)
+        pending_schedule: List[Tuple[str, Any, Any, str]] = []
 
+        # ---- 第一阶段：新季包接管、已整理推进/清理、小包清理 ----
         for svc_name, svc in services.items():
             qb = svc.instance
             torrents, err = qb.get_torrents()
@@ -427,16 +434,7 @@ class QbRelay(_PluginBase):
                 logger.warning(f"{self.LOG_TAG}[{svc_name}] 获取种子列表失败")
                 continue
 
-            # 优先处理已在接力且正在下载的，其次按添加时间先后
-            def _sort_key(tor: Any) -> Tuple[int, int]:
-                h = str(getattr(tor, "hash", ""))
-                is_running = 0 if (h in relay_tasks and relay_tasks[h].get("status") == "downloading") else 1
-                added = int(getattr(tor, "added_on", 0) or 0)
-                return (is_running, added)
-
-            torrents_sorted = sorted(torrents, key=_sort_key)
-
-            for t in torrents_sorted:
+            for t in torrents:
                 thash = str(getattr(t, "hash", ""))
                 if not thash:
                     continue
@@ -446,6 +444,7 @@ class QbRelay(_PluginBase):
                 tstate = str(getattr(t, "state", ""))
                 tsize = int(getattr(t, "size", 0) or 0)
                 tprogress = float(getattr(t, "progress", 0) or 0)
+                tdlspeed_kbps = round(float(getattr(t, "dlspeed", 0) or 0) / 1024.0, 1)
                 tsave_path = str(getattr(t, "save_path", "") or "")
                 tags = _parse_tags(getattr(t, "tags", ""))
 
@@ -459,7 +458,7 @@ class QbRelay(_PluginBase):
                 if thash not in relay_tasks:
                     threshold_bytes = int(self._size_threshold_gb * (1024 ** 3))
 
-                    # 若开启了「小包整理后自动清理」，处理已完成且已整理的非接力种子
+                    # 小包/单文件整理后自动清理
                     if (
                         self._clean_small_torrents
                         and RELAY_TAG not in tags
@@ -501,16 +500,6 @@ class QbRelay(_PluginBase):
                     if RELAY_TAG not in tags:
                         qb.set_torrents_tag(ids=thash, tags=[RELAY_TAG])
 
-                    if active_relay_count < self._max_active_relays and not self._disk_paused:
-                        if self._auto_resume and tstate in PAUSED_DL_STATES:
-                            qb.start_torrents(ids=thash)
-                        active_relay_count += 1
-                        status = "downloading"
-                    else:
-                        if tstate in DOWNLOADING_STATES:
-                            qb.stop_torrents(ids=thash)
-                        status = "queued"
-
                     relay_tasks[thash] = {
                         "downloader": svc_name,
                         "name": tname,
@@ -518,26 +507,33 @@ class QbRelay(_PluginBase):
                         "ordered_video_ids": ordered_vids,
                         "active_ids": first_batch,
                         "completed_ids": [],
-                        "status": status,
-                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "status": "queued",
+                        "low_speed_since": None,
+                        "demoted_at": 0.0,
+                        "last_speed_kbps": tdlspeed_kbps,
+                        "updated_at": now_str,
                     }
                     state_changed = True
+                    pending_schedule.append((svc_name, qb, t, thash))
                     continue
 
                 # 情况 B：已在接力队列中的种子
                 task = relay_tasks[thash]
+                if task.get("status") == "completed":
+                    continue
+
+                task["last_speed_kbps"] = tdlspeed_kbps
                 ordered_vids = list(task.get("ordered_video_ids") or [])
                 active_ids = list(task.get("active_ids") or [])
                 completed_ids = list(task.get("completed_ids") or [])
 
-                # 检查当前批次是否已被 MP 整理（带有已整理标签）
+                # 已由 MP 整理完成（带已整理标签）
                 if self._transferred_tag and self._transferred_tag in tags:
                     files = qb.get_files(tid=thash)
                     if not files:
                         continue
                     _, video_to_subs, all_ids = self._extract_video_and_sub_map(files)
 
-                    # 收集当前批次涉及的视频 + 字幕 file_id
                     done_file_ids: Set[int] = set(active_ids)
                     for vid in active_ids:
                         done_file_ids.update(video_to_subs.get(vid, []))
@@ -551,35 +547,24 @@ class QbRelay(_PluginBase):
                         for vid in next_batch:
                             enable_ids.extend(video_to_subs.get(vid, []))
 
-                        # 1. 先将已整理集置 0，仅勾选下一批
                         self._set_batch_priorities(qb, thash, all_ids, enable_ids)
-                        # 2. 精准删除已整理集的本地文件释放空间（适配 copy 模式）
                         del_cnt, freed_b = self._delete_local_files(tsave_path, files, done_file_ids)
-                        # 3. 移除已整理标签
                         qb.remove_torrents_tag(ids=thash, tag=self._transferred_tag)
-
-                        if active_relay_count < self._max_active_relays and not self._disk_paused:
-                            qb.start_torrents(ids=thash)
-                            active_relay_count += 1
-                            status = "downloading"
-                        else:
-                            qb.stop_torrents(ids=thash)
-                            status = "queued"
 
                         logger.info(
                             f"{self.LOG_TAG}[{svc_name}] 《{tname}》已完成 {len(completed_ids)}/{len(ordered_vids)} 集"
                             f"（本地清理 {del_cnt} 文件 / {freed_b / (1024 ** 3):.2f}GB），"
-                            f"推进下一批 file_ids={next_batch}（状态={status}）"
+                            f"推进下一批 file_ids={next_batch}"
                         )
                         task.update({
                             "active_ids": next_batch,
                             "completed_ids": completed_ids,
-                            "status": status,
-                            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "low_speed_since": None,
+                            "updated_at": now_str,
                         })
                         state_changed = True
+                        pending_schedule.append((svc_name, qb, t, thash))
                     else:
-                        # 全部集数整理完成！
                         qb.set_files(torrent_hash=thash, file_ids=all_ids, priority=0)
                         del_cnt, freed_b = self._delete_local_files(tsave_path, files, done_file_ids)
                         qb.set_torrents_tag(ids=thash, tags=[DONE_TAG])
@@ -602,7 +587,9 @@ class QbRelay(_PluginBase):
                             "active_ids": [],
                             "completed_ids": _completed_vids_all(ordered_vids, completed_ids),
                             "status": "completed",
-                            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "low_speed_since": None,
+                            "last_speed_kbps": 0.0,
+                            "updated_at": now_str,
                         })
                         state_changed = True
                         self._send_notice(
@@ -610,25 +597,81 @@ class QbRelay(_PluginBase):
                             f"《{tname}》全部 {len(ordered_vids)} 集已逐集下载并整理至网盘，已执行收尾动作：{self._after_complete}。",
                         )
                 else:
-                    # 尚未整理完成，严格协调并发队列（仅允许 max_active_relays 个同时下载）
-                    if task.get("status") != "completed":
-                        if active_relay_count < self._max_active_relays and not self._disk_paused:
-                            active_relay_count += 1
-                            if self._auto_resume and tstate in PAUSED_DL_STATES:
-                                qb.start_torrents(ids=thash)
-                                logger.info(f"{self.LOG_TAG}[{svc_name}] 恢复接力种子《{tname}》继续下载")
-                            if task.get("status") != "downloading":
-                                task["status"] = "downloading"
-                                task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    pending_schedule.append((svc_name, qb, t, thash))
+
+        # ---- 第二阶段：低速/死种判定 + 并发队列调度 ----
+        if not self._disk_paused and pending_schedule:
+            has_waiting_candidates = len(pending_schedule) > self._max_active_relays
+
+            # 2.1 检查当前正在下载中的接力种子是否持续低速超时
+            if self._stall_speed_kb > 0 and has_waiting_candidates:
+                timeout_sec = self._stall_timeout_minutes * 60
+                for svc_name, qb, t, thash in pending_schedule:
+                    task = relay_tasks[thash]
+                    tstate = str(getattr(t, "state", ""))
+                    tprogress = float(getattr(t, "progress", 0) or 0)
+                    speed_kbps = float(task.get("last_speed_kbps") or 0.0)
+
+                    # 只对正在下载且尚未下完当前集的活跃接力种做低速检测
+                    if task.get("status") == "downloading" and tstate in DOWNLOADING_STATES and tprogress < 0.999:
+                        if speed_kbps < self._stall_speed_kb:
+                            since = task.get("low_speed_since")
+                            if not since:
+                                task["low_speed_since"] = now_ts
+                                state_changed = True
+                            elif (now_ts - float(since)) >= timeout_sec:
+                                logger.warning(
+                                    f"{self.LOG_TAG}[{svc_name}] 《{task.get('name')}》持续低速"
+                                    f"（当前 {_format_speed(speed_kbps)} < {self._stall_speed_kb:.0f} KB/s，已持续 {self._stall_timeout_minutes} 分钟），"
+                                    f"暂缓让位并切换队列中其他种子"
+                                )
+                                qb.stop_torrents(ids=thash)
+                                task["status"] = "demoted"
+                                task["demoted_at"] = now_ts
+                                task["low_speed_since"] = None
+                                task["updated_at"] = now_str
                                 state_changed = True
                         else:
-                            if tstate in DOWNLOADING_STATES:
-                                qb.stop_torrents(ids=thash)
-                                logger.info(f"{self.LOG_TAG}[{svc_name}] 并发已满，暂停《{tname}》进入排队")
-                            if task.get("status") != "queued":
-                                task["status"] = "queued"
-                                task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            if task.get("low_speed_since") is not None:
+                                task["low_speed_since"] = None
                                 state_changed = True
+
+            # 2.2 按优先级排序：未让位优先 > 最早让位 > 已在下载 > 添加时间
+            def _sched_sort_key(item: Tuple[str, Any, Any, str]) -> Tuple[int, float, int, int]:
+                _, _, tor, h = item
+                tk = relay_tasks[h]
+                demoted_at = float(tk.get("demoted_at") or 0.0)
+                is_demoted = 1 if demoted_at > 0 else 0
+                is_running = 0 if tk.get("status") == "downloading" else 1
+                added = int(getattr(tor, "added_on", 0) or 0)
+                return (is_demoted, demoted_at, is_running, added)
+
+            pending_schedule.sort(key=_sched_sort_key)
+
+            # 2.3 分配 max_active_relays 个活跃名额
+            for idx, (svc_name, qb, t, thash) in enumerate(pending_schedule):
+                task = relay_tasks[thash]
+                tstate = str(getattr(t, "state", ""))
+                tname = str(getattr(t, "name", thash))
+
+                if idx < self._max_active_relays:
+                    if self._auto_resume and tstate in PAUSED_DL_STATES:
+                        qb.start_torrents(ids=thash)
+                        logger.info(f"{self.LOG_TAG}[{svc_name}] 启动/轮换接力种子《{tname}》开始下载")
+                    if task.get("status") != "downloading":
+                        task["status"] = "downloading"
+                        task["low_speed_since"] = None
+                        task["updated_at"] = now_str
+                        state_changed = True
+                else:
+                    if tstate in DOWNLOADING_STATES:
+                        qb.stop_torrents(ids=thash)
+                        logger.info(f"{self.LOG_TAG}[{svc_name}] 并发已满，暂停《{tname}》进入排队")
+                    if task.get("status") not in ("queued", "demoted"):
+                        task["status"] = "queued"
+                        task["low_speed_since"] = None
+                        task["updated_at"] = now_str
+                        state_changed = True
 
         # 清理已从 qB 删除的旧任务记录（保留已完成最近 20 条供面板展示）
         stale = [
@@ -834,7 +877,27 @@ class QbRelay(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {"model": "stall_speed_kb", "label": "低速轮换阈值 (KB/s, 0禁用)", "type": "number"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {"model": "stall_timeout_minutes", "label": "持续低速超时 (分钟)", "type": "number"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -844,21 +907,11 @@ class QbRelay(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {"model": "disk_check_path", "label": "磁盘检测路径（容器内）"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "path_mapping", "label": "qB→容器路径映射（如 /home/iota:/iota）"},
+                                        "props": {"model": "path_mapping", "label": "qB→容器路径映射"},
                                     }
                                 ],
                             },
@@ -876,7 +929,7 @@ class QbRelay(_PluginBase):
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
-                                            "text": "请将 MoviePilot 目录配置设为「下载器监控」+「复制 (copy)」模式！避免 move 模式在整理完第 1 集后直接删除整个种子。本插件会在每集打上「已整理」标签后自动置优先级为 0、删除本地已整理文件并接力下一集。",
+                                            "text": "请将 MoviePilot 目录配置设为「下载器监控」+「复制 (copy)」模式。活跃接力种子若持续低于「低速轮换阈值」超过「持续低速超时」，会自动让位排到队尾并立即切换其他种子下载。",
                                         },
                                     }
                                 ],
@@ -905,6 +958,8 @@ class QbRelay(_PluginBase):
             "min_free_gb": 15,
             "resume_buffer_gb": 10,
             "disk_check_path": "/iota/Downloads",
+            "stall_speed_kb": 200,
+            "stall_timeout_minutes": 10,
         }
 
     def get_page(self) -> List[dict]:
@@ -917,22 +972,26 @@ class QbRelay(_PluginBase):
         status_map = {
             "downloading": "下载中",
             "queued": "排队等待",
+            "demoted": "低速让位",
             "completed": "已完成",
         }
         sorted_tasks = sorted(
             relay_tasks.values(),
-            key=lambda x: x.get("updated_at", ""),
-            reverse=True,
+            key=lambda x: (0 if x.get("status") == "downloading" else 1, x.get("updated_at", "")),
+            reverse=False,
         )
         for item in sorted_tasks:
             done_cnt = len(item.get("completed_ids") or [])
             total_cnt = int(item.get("total_videos") or 0)
+            st = item.get("status", "")
+            speed_str = _format_speed(item.get("last_speed_kbps")) if st == "downloading" else "-"
             rows.append({
                 "component": "tr",
                 "content": [
                     {"component": "td", "text": item.get("name", "")},
                     {"component": "td", "text": f"{done_cnt} / {total_cnt} 集"},
-                    {"component": "td", "text": status_map.get(item.get("status", ""), item.get("status", ""))},
+                    {"component": "td", "text": speed_str},
+                    {"component": "td", "text": status_map.get(st, st)},
                     {"component": "td", "text": item.get("updated_at", "")},
                 ],
             })
@@ -941,7 +1000,7 @@ class QbRelay(_PluginBase):
             rows.append({
                 "component": "tr",
                 "content": [
-                    {"component": "td", "props": {"colspan": 4, "class": "text-center"}, "text": "暂无接力中的大季包任务"}
+                    {"component": "td", "props": {"colspan": 5, "class": "text-center"}, "text": "暂无接力中的大季包任务"}
                 ],
             })
 
@@ -958,7 +1017,7 @@ class QbRelay(_PluginBase):
                                 "props": {
                                     "type": "warning" if self._disk_paused else "success",
                                     "variant": "tonal",
-                                    "text": f"磁盘状态：{disk_status} ｜ 路径 {self._disk_check_path} 剩余可用：{disk_text}（阈值 {self._min_free_gb} GB）",
+                                    "text": f"磁盘状态：{disk_status} ｜ 路径 {self._disk_check_path} 剩余可用：{disk_text}（阈值 {self._min_free_gb} GB ｜ 低速轮换 <{self._stall_speed_kb:.0f} KB/s 持续 {self._stall_timeout_minutes} 分钟）",
                                 },
                             }
                         ],
@@ -979,6 +1038,7 @@ class QbRelay(_PluginBase):
                                                 "content": [
                                                     {"component": "th", "text": "种子名称"},
                                                     {"component": "th", "text": "接力进度"},
+                                                    {"component": "th", "text": "实时速度"},
                                                     {"component": "th", "text": "状态"},
                                                     {"component": "th", "text": "更新时间"},
                                                 ],
