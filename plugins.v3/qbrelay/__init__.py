@@ -45,6 +45,17 @@ DOWNLOADING_STATES = {
 }
 RELAY_TAG = "QB_RELAY"
 DONE_TAG = "RELAY_DONE"
+# 不应自动重试的永久性整理失败关键词（如文件已存在、无法识别等）
+NON_RETRYABLE_TRANSFER_ERRORS = (
+    "媒体库存在同名文件",
+    "未识别到媒体信息",
+    "文件已存在",
+    "不支持的文件",
+    "源文件不存在",
+    "源目录不存在",
+    "路径不存在",
+    "跳过整理",
+)
 
 
 def _natural_key(text: str) -> List[Any]:
@@ -83,9 +94,9 @@ class QbRelay(_PluginBase):
     """qBittorrent 逐集接力下载插件（MoviePilot V3）。"""
 
     plugin_name = "qB逐集接力下载"
-    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，支持低速自动轮换、死种自动换源重下、小包自动清理与磁盘水位保护。"
+    plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，支持低速自动轮换、死种自动换源重下、失败整理定时重试、小包自动清理与磁盘水位保护。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.3.1"
+    plugin_version = "1.4.0"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
     project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
@@ -119,6 +130,9 @@ class QbRelay(_PluginBase):
     _dead_replace_enabled: bool = True
     _dead_timeout_minutes: int = 60
     _dead_max_retries: int = 2
+    _auto_retry_transfer: bool = True
+    _transfer_retry_interval_minutes: int = 30
+    _transfer_retry_max_count: int = 6
 
     _lock = threading.Lock()
     _debounce_timer: Optional[threading.Timer] = None
@@ -152,6 +166,17 @@ class QbRelay(_PluginBase):
             self._dead_replace_enabled = bool(config.get("dead_replace_enabled", True))
             self._dead_timeout_minutes = max(10, int(config.get("dead_timeout_minutes") or 60))
             self._dead_max_retries = max(1, int(config.get("dead_max_retries") or 2))
+            self._auto_retry_transfer = bool(config.get("auto_retry_transfer", True))
+            self._transfer_retry_interval_minutes = max(5, int(config.get("transfer_retry_interval_minutes") or 30))
+            self._transfer_retry_max_count = max(1, int(config.get("transfer_retry_max_count") or 6))
+
+        # 从持久化状态恢复磁盘暂停标志，避免容器重启后丢失恢复记录
+        try:
+            disk_state = self.get_data("disk_guard_state") or {}
+            self._disk_paused = bool(disk_state.get("paused", False))
+            self._disk_alert_sent = bool(disk_state.get("alert_sent", False))
+        except Exception:
+            pass
 
         if self._onlyonce:
             logger.info(f"{self.LOG_TAG}收到立即运行指令，开始执行一次巡检")
@@ -185,6 +210,9 @@ class QbRelay(_PluginBase):
             "dead_replace_enabled": self._dead_replace_enabled,
             "dead_timeout_minutes": self._dead_timeout_minutes,
             "dead_max_retries": self._dead_max_retries,
+            "auto_retry_transfer": self._auto_retry_transfer,
+            "transfer_retry_interval_minutes": self._transfer_retry_interval_minutes,
+            "transfer_retry_max_count": self._transfer_retry_max_count,
         }
 
     def get_state(self) -> bool:
@@ -363,7 +391,7 @@ class QbRelay(_PluginBase):
             logger.warning(f"{self.LOG_TAG}《{tname}》未在下载历史找到 TMDB 媒体信息，跳过自动换源")
             return False
 
-        media_key = f"{hist[media_source]}:{hist[media_id]}:{hist[seasons]}"
+        media_key = f"{hist['media_source']}:{hist['media_id']}:{hist['seasons']}"
         replace_hist: Dict[str, Dict[str, Any]] = self.get_data("dead_replace_history") or {}
         rec = replace_hist.get(media_key) or {"count": 0, "bad_titles": [], "last_try": 0.0}
 
@@ -374,7 +402,7 @@ class QbRelay(_PluginBase):
 
         if int(rec.get("count") or 0) >= self._dead_max_retries:
             logger.warning(
-                f"{self.LOG_TAG}《{hist[title]} {hist[seasons]}》已达到最大自动换源次数 ({self._dead_max_retries})，不再自动换源"
+                f"{self.LOG_TAG}《{hist['title']} {hist['seasons']}》已达到最大自动换源次数 ({self._dead_max_retries})，不再自动换源"
             )
             return False
 
@@ -400,7 +428,7 @@ class QbRelay(_PluginBase):
         try:
             # 1. 拉取媒体信息
             mr = requests.get(
-                f"{base}/media/{hist[media_id]}",
+                f"{base}/media/{hist['media_id']}",
                 params={**params, "media_source": hist["media_source"], "type_name": hist["type"]},
                 timeout=25,
             )
@@ -488,6 +516,215 @@ class QbRelay(_PluginBase):
         except Exception as err:
             logger.error(f"{self.LOG_TAG}死种自动换源异常 ({tname}): {err}")
             return False
+
+    @staticmethod
+    def _is_retryable_transfer_error(err_msg: str) -> bool:
+        """判断整理错误信息是否属于可自动重试的临时性异常（如 115 风控/网络波动）。"""
+        text = str(err_msg or "").strip()
+        if not text:
+            return True
+        for kw in NON_RETRYABLE_TRANSFER_ERRORS:
+            if kw in text:
+                return False
+        return True
+
+    def _retry_failed_transfers(self, now_ts: float, now_str: str) -> int:
+        """
+        检查 MoviePilot V3 整理队列中因 115 风控/网络异常转入人工复核（manual_review）
+        或执行失败（failed）的任务，按冷却间隔自动放行重试，单次最多触发 3 条防风控。
+        """
+        if not self._auto_retry_transfer:
+            return 0
+
+        try:
+            from app.chain.transfer import TransferChain
+            from app.application.transfer.execution import (
+                TransferExecutionCommand,
+                TransferExecutionState,
+                TransferManualReviewDecision,
+                TransferManualReviewQuery,
+            )
+        except Exception as err:
+            logger.debug(f"{self.LOG_TAG}当前环境不支持 MP V3 durable 整理重试接口: {err}")
+            return 0
+
+        try:
+            tc = TransferChain()
+            repo = getattr(tc, "transfer_execution_repository", None)
+            if repo is None:
+                return 0
+        except Exception as err:
+            logger.debug(f"{self.LOG_TAG}获取 TransferChain 实例失败，跳过本次整理重试检查: {err}")
+            return 0
+
+        retry_hist: Dict[str, Dict[str, Any]] = self.get_data("transfer_retry_history") or {}
+        hist_changed = False
+        interval_sec = max(300, self._transfer_retry_interval_minutes * 60)
+        max_per_run = 3
+        retried_count = 0
+        active_task_ids: Set[str] = set()
+
+        # 1. 检查 manual_review（如 115 风控导致外部状态 unknown 被拦截的任务）
+        try:
+            review_page = TransferManualReviewQuery(repo).list(
+                state=TransferExecutionState.MANUAL_REVIEW,
+                page=1,
+                page_size=50,
+            )
+            review_items = list(getattr(review_page, "items", None) or [])
+        except Exception as err:
+            logger.warning(f"{self.LOG_TAG}查询 MP 人工复核整理队列失败: {err}")
+            review_items = []
+
+        for item in review_items:
+            task_id = str(getattr(item, "task_id", "") or "")
+            if not task_id:
+                continue
+            active_task_ids.add(task_id)
+
+            src_obj = getattr(item, "source", None)
+            src_storage = str(getattr(src_obj, "storage", "local") or "local")
+            src_path = str(getattr(src_obj, "path", "") or "")
+            step_obj = getattr(item, "step", None)
+            op_id = str(getattr(step_obj, "operation_id", "") or "")
+            step_err = str(getattr(step_obj, "error", "") or "")
+
+            if not op_id or not self._is_retryable_transfer_error(step_err):
+                continue
+            if src_storage == "local" and src_path and not os.path.exists(src_path):
+                continue
+
+            rec = retry_hist.get(task_id) or {"count": 0, "last_try": 0.0, "notified_exhausted": False, "path": src_path}
+            if int(rec.get("count") or 0) >= self._transfer_retry_max_count:
+                if not rec.get("notified_exhausted"):
+                    rec["notified_exhausted"] = True
+                    rec["updated_at"] = now_str
+                    retry_hist[task_id] = rec
+                    hist_changed = True
+                    self._send_notice(
+                        "qB逐集接力：整理自动重试已达上限",
+                        f"文件 {os.path.basename(src_path) or task_id} 已自动重试 {self._transfer_retry_max_count} 次仍失败，请检查 115 状态或到整理队列人工处理。\n最近报错：{step_err[:200]}",
+                    )
+                continue
+
+            if now_ts - float(rec.get("last_try") or 0.0) < interval_sec:
+                continue
+            if retried_count >= max_per_run:
+                continue
+
+            try:
+                TransferExecutionCommand(repo).resolve_manual_review(
+                    task_id=task_id,
+                    operation_id=op_id,
+                    decision=TransferManualReviewDecision.NOT_APPLIED,
+                    actor="QbRelay",
+                    reason=f"QbRelay 定时自动重试（第 {int(rec.get('count') or 0) + 1} 次），疑似 115 风控或临时异常",
+                )
+                rec["count"] = int(rec.get("count") or 0) + 1
+                rec["last_try"] = now_ts
+                rec["path"] = src_path
+                rec["updated_at"] = now_str
+                retry_hist[task_id] = rec
+                hist_changed = True
+                retried_count += 1
+                logger.info(
+                    f"{self.LOG_TAG}已自动放行人工复核整理任务重整（第 {rec['count']}/{self._transfer_retry_max_count} 次）: "
+                    f"{os.path.basename(src_path) or task_id}（原报错: {step_err[:120]}）"
+                )
+            except Exception as err:
+                logger.warning(f"{self.LOG_TAG}自动放行人工复核任务失败 ({task_id}): {err}")
+
+        # 2. 检查 transferpending 中 execution_state = 'failed' 的临时异常任务
+        db_path = Path(settings.CONFIG_PATH) / "user.db"
+        if db_path.exists():
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT task_id, storage, src_path, last_error "
+                    "FROM transferpending WHERE execution_state = 'failed' ORDER BY id DESC LIMIT 30"
+                )
+                failed_rows = cur.fetchall()
+                conn.close()
+            except Exception as err:
+                logger.debug(f"{self.LOG_TAG}读取 transferpending failed 记录跳过: {err}")
+                failed_rows = []
+
+            for row in failed_rows:
+                task_id = str(row[0] or "")
+                src_storage = str(row[1] or "local")
+                src_path = str(row[2] or "")
+                last_err = str(row[3] or "")
+                if not task_id:
+                    continue
+                active_task_ids.add(task_id)
+
+                if not self._is_retryable_transfer_error(last_err):
+                    continue
+                if src_storage == "local" and src_path and not os.path.exists(src_path):
+                    continue
+
+                rec = retry_hist.get(task_id) or {"count": 0, "last_try": 0.0, "notified_exhausted": False, "path": src_path}
+                if int(rec.get("count") or 0) >= self._transfer_retry_max_count:
+                    if not rec.get("notified_exhausted"):
+                        rec["notified_exhausted"] = True
+                        rec["updated_at"] = now_str
+                        retry_hist[task_id] = rec
+                        hist_changed = True
+                        self._send_notice(
+                            "qB逐集接力：整理自动重试已达上限",
+                            f"文件 {os.path.basename(src_path) or task_id} 已自动重试 {self._transfer_retry_max_count} 次仍失败，请检查 115 状态。\n最近报错：{last_err[:200]}",
+                        )
+                    continue
+
+                if now_ts - float(rec.get("last_try") or 0.0) < interval_sec:
+                    continue
+                if retried_count >= max_per_run:
+                    continue
+
+                try:
+                    res = TransferExecutionCommand(repo).request_retry(
+                        task_id=task_id,
+                        reason=f"QbRelay 定时自动重试失败整理（第 {int(rec.get('count') or 0) + 1} 次）",
+                        requested_by="QbRelay",
+                    )
+                    if getattr(res, "accepted", False):
+                        rec["count"] = int(rec.get("count") or 0) + 1
+                        rec["last_try"] = now_ts
+                        rec["path"] = src_path
+                        rec["updated_at"] = now_str
+                        retry_hist[task_id] = rec
+                        hist_changed = True
+                        retried_count += 1
+                        logger.info(
+                            f"{self.LOG_TAG}已自动提交失败整理任务重试（第 {rec['count']}/{self._transfer_retry_max_count} 次）: "
+                            f"{os.path.basename(src_path) or task_id}（原报错: {last_err[:120]}）"
+                        )
+                except Exception as err:
+                    logger.warning(f"{self.LOG_TAG}自动重试失败整理任务异常 ({task_id}): {err}")
+
+        # 3. 唤醒 MP durable 整理恢复线程立即消费 retry_wait
+        if retried_count > 0:
+            wakeup = getattr(tc, "_recovery_wakeup_event", None)
+            if wakeup is not None:
+                try:
+                    wakeup.set()
+                except Exception:
+                    pass
+
+        # 清理已解决/不再存在的旧重试记录
+        stale_keys = [
+            tid for tid, rec in retry_hist.items()
+            if tid not in active_task_ids and (now_ts - float(rec.get("last_try") or 0.0)) > 86400
+        ]
+        for tid in stale_keys:
+            retry_hist.pop(tid, None)
+            hist_changed = True
+
+        if hist_changed:
+            self.save_data("transfer_retry_history", retry_hist)
+
+        return retried_count
 
     def _send_notice(self, title: str, text: str):
         if not self._notify:
@@ -577,8 +814,18 @@ class QbRelay(_PluginBase):
         now_ts = time.time()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        # 0. 检查并定时自动重试 MP 整理失败 / 人工复核（115 风控）任务（低水位也允许执行，以便上传后释放空间）
+        try:
+            self._retry_failed_transfers(now_ts, now_str)
+        except Exception as err:
+            logger.warning(f"{self.LOG_TAG}执行失败整理自动重试异常: {err}")
+
         # 1. 磁盘水位检查（低水位仅暂停下载，不提前 return，允许继续清理已整理文件自愈）
         free_gb = self._get_free_disk_gb()
+        disk_state: Dict[str, Any] = self.get_data("disk_guard_state") or {}
+        paused_by_disk: Dict[str, List[str]] = dict(disk_state.get("paused_hashes") or {})
+        disk_state_changed = False
+
         if self._min_free_gb > 0 and free_gb is not None:
             if free_gb < self._min_free_gb:
                 logger.warning(
@@ -595,19 +842,62 @@ class QbRelay(_PluginBase):
                     ]
                     if dl_hashes:
                         qb.stop_torrents(ids=dl_hashes)
+                        # 记录被磁盘保护暂停的任务（用于空间恢复后自动恢复非接力小包）
+                        prev = set(paused_by_disk.get(svc_name) or [])
+                        prev.update(dl_hashes)
+                        paused_by_disk[svc_name] = list(prev)
+                        disk_state_changed = True
                         logger.info(f"{self.LOG_TAG}[{svc_name}] 已暂停 {len(dl_hashes)} 个下载中任务")
-                self._disk_paused = True
+                if not self._disk_paused:
+                    self._disk_paused = True
+                    disk_state_changed = True
                 if not self._disk_alert_sent:
                     self._disk_alert_sent = True
+                    disk_state_changed = True
                     self._send_notice(
                         "qB逐集接力：磁盘空间不足已暂停",
                         f"检测路径 {self._disk_check_path} 剩余 {free_gb} GB（低于 {self._min_free_gb} GB），"
                         f"已自动暂停下载任务（仍继续清理已整理文件以释放空间），待恢复至 {self._min_free_gb + self._resume_buffer_gb:.1f} GB 后自动恢复。",
                     )
-            elif self._disk_paused and free_gb >= (self._min_free_gb + self._resume_buffer_gb):
+            elif (self._disk_paused or paused_by_disk) and free_gb >= (self._min_free_gb + self._resume_buffer_gb):
                 logger.info(f"{self.LOG_TAG}磁盘剩余空间已恢复至 {free_gb}GB，解除水位暂停状态")
+                # 自动恢复此前因磁盘保护被暂停的非接力任务（大季包交由第二阶段按并发上限调度）
+                if self._auto_resume and paused_by_disk:
+                    for svc_name, svc in services.items():
+                        saved_hashes = set(paused_by_disk.get(svc_name) or [])
+                        if not saved_hashes:
+                            continue
+                        qb = svc.instance
+                        torrents, err = qb.get_torrents()
+                        if err or not torrents:
+                            continue
+                        resume_non_relay = [
+                            t.hash for t in torrents
+                            if t.hash in saved_hashes
+                            and getattr(t, "state", "") in PAUSED_DL_STATES
+                            and RELAY_TAG not in _parse_tags(getattr(t, "tags", ""))
+                            and DONE_TAG not in _parse_tags(getattr(t, "tags", ""))
+                        ]
+                        if resume_non_relay:
+                            qb.start_torrents(ids=resume_non_relay)
+                            logger.info(
+                                f"{self.LOG_TAG}[{svc_name}] 磁盘恢复安全水位，已自动恢复 {len(resume_non_relay)} 个被暂停的非接力任务"
+                            )
+                paused_by_disk = {}
                 self._disk_paused = False
                 self._disk_alert_sent = False
+                disk_state_changed = True
+
+        if disk_state_changed:
+            self.save_data(
+                "disk_guard_state",
+                {
+                    "paused": self._disk_paused,
+                    "alert_sent": self._disk_alert_sent,
+                    "paused_hashes": paused_by_disk,
+                    "updated_at": now_str,
+                },
+            )
 
         # 2. 读取持久化状态
         relay_tasks: Dict[str, Dict[str, Any]] = self.get_data("relay_tasks") or {}
@@ -836,7 +1126,7 @@ class QbRelay(_PluginBase):
                                     logger.warning(
                                         f"{self.LOG_TAG}[{svc_name}] 《{tname}》持续低速"
                                         f"（当前 {_format_speed(speed_kbps)} < {self._stall_speed_kb:.0f} KB/s，"
-                                        f"本次持续 {self._stall_timeout_minutes} 分钟，累计 {task[total_low_speed_sec] / 60:.0f} 分钟），"
+                                        f"本次持续 {self._stall_timeout_minutes} 分钟，累计 {task['total_low_speed_sec'] / 60:.0f} 分钟），"
                                         f"暂缓让位并切换队列中其他种子"
                                     )
                                     qb.stop_torrents(ids=thash)
@@ -1203,6 +1493,52 @@ class QbRelay(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "auto_retry_transfer",
+                                            "label": "定时自动重试整理失败/人工复核任务",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "transfer_retry_interval_minutes",
+                                            "label": "失败整理重试冷却间隔 (分钟)",
+                                            "type": "number",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "transfer_retry_max_count",
+                                            "label": "单任务最大自动重试整理次数",
+                                            "type": "number",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -1210,7 +1546,7 @@ class QbRelay(_PluginBase):
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
-                                            "text": "低速让位（默认10分钟）会先暂缓并切换其他种子；若累计低速超过死种换源超时（默认60分钟），插件会自动搜索同剧同季且做种数≥1的新源，确认推送成功后再删除旧死种。",
+                                            "text": "低速让位（默认10分钟）会先暂缓并切换其他种子；若累计低速超过死种换源超时（默认60分钟），插件会自动搜索同剧同季且做种数≥1的新源。开启「失败整理自动重试」后，遇到 115 风控/网络异常转入人工复核或失败的整理任务会按冷却间隔自动放行重试。",
                                         },
                                     }
                                 ],
@@ -1244,6 +1580,9 @@ class QbRelay(_PluginBase):
             "dead_replace_enabled": True,
             "dead_timeout_minutes": 60,
             "dead_max_retries": 2,
+            "auto_retry_transfer": True,
+            "transfer_retry_interval_minutes": 30,
+            "transfer_retry_max_count": 6,
         }
 
     def get_page(self) -> List[dict]:
@@ -1308,7 +1647,8 @@ class QbRelay(_PluginBase):
                                     "text": (
                                         f"磁盘状态：{disk_status} ｜ 剩余可用：{disk_text}（阈值 {self._min_free_gb} GB）"
                                         f" ｜ 低速让位：<{self._stall_speed_kb:.0f} KB/s 持续 {self._stall_timeout_minutes}m"
-                                        f" ｜ 死种换源：{开启 if self._dead_replace_enabled else 关闭}（累计 {self._dead_timeout_minutes}m）"
+                                        f" ｜ 死种换源：{'开启' if self._dead_replace_enabled else '关闭'}（累计 {self._dead_timeout_minutes}m）"
+                                        f" ｜ 整理重试：{'开启' if self._auto_retry_transfer else '关闭'}（每 {self._transfer_retry_interval_minutes}m，上限 {self._transfer_retry_max_count} 次）"
                                     ),
                                 },
                             }
