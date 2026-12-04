@@ -117,7 +117,7 @@ class QbRelay(_PluginBase):
     plugin_name = "qB逐集接力下载"
     plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，支持低速自动轮换、死种自动换源重下、失败整理定时重试、小包自动清理与磁盘水位保护。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
     project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
@@ -779,6 +779,27 @@ class QbRelay(_PluginBase):
                     continue
 
                 try:
+                    # 绕过 MP V3 内核缺陷：resolve_overwrite 遇到 115 超时时会被标为 succeeded 并缓存旧 failure，
+                    # 导致直接 request_retry 仍瞬间吐旧错；重试前先清理该条带 failure 的脏 resolve_overwrite 步骤。
+                    if db_path.exists():
+                        try:
+                            wconn = sqlite3.connect(str(db_path), timeout=5)
+                            wcur = wconn.cursor()
+                            wcur.execute(
+                                "DELETE FROM transferexecutionstep "
+                                "WHERE task_id = ? AND kind = 'resolve_overwrite' "
+                                "AND state = 'succeeded' AND result_payload LIKE '%\"failure\": {%'",
+                                (task_id,),
+                            )
+                            if wcur.rowcount > 0:
+                                logger.info(
+                                    f"{self.LOG_TAG}已清理任务 {task_id[:8]} 缓存旧 115 报错的脏 resolve_overwrite 步骤 ({wcur.rowcount} 条)"
+                                )
+                            wconn.commit()
+                            wconn.close()
+                        except Exception as step_err:
+                            logger.debug(f"{self.LOG_TAG}清理脏 resolve_overwrite 步骤跳过: {step_err}")
+
                     res = TransferExecutionCommand(repo).request_retry(
                         task_id=task_id,
                         reason=f"QbRelay 定时自动重试失败整理（第 {int(rec.get('count') or 0) + 1} 次）",
