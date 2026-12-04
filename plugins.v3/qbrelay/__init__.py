@@ -45,6 +45,28 @@ DOWNLOADING_STATES = {
 }
 RELAY_TAG = "QB_RELAY"
 DONE_TAG = "RELAY_DONE"
+# 明确属于 115/网盘/网络临时异常的关键词（最高优先级判定为可自动重试，防止被其他文案误过滤）
+TRANSIENT_RETRYABLE_TRANSFER_ERRORS = (
+    "【115】",
+    "proapi.115.com",
+    "网络错误",
+    "请求失败",
+    "接口错误",
+    "无法确认文件状态",
+    "无法确认目标文件状态",
+    "检索出错",
+    "timed out",
+    "timeout",
+    "超时",
+    "风控",
+    "unknown",
+    "连接失败",
+    "connection",
+    "502",
+    "503",
+    "504",
+    "429",
+)
 # 不应自动重试的永久性整理失败关键词（如文件已存在、无法识别等）
 NON_RETRYABLE_TRANSFER_ERRORS = (
     "媒体库存在同名文件",
@@ -54,7 +76,6 @@ NON_RETRYABLE_TRANSFER_ERRORS = (
     "源文件不存在",
     "源目录不存在",
     "路径不存在",
-    "跳过整理",
 )
 
 
@@ -96,7 +117,7 @@ class QbRelay(_PluginBase):
     plugin_name = "qB逐集接力下载"
     plugin_desc = "面向小盘 VPS 的 PT 大季包逐集接力下载：搭配 MP 复制模式，每集整理上传后自动删本地文件并推进下一集，支持低速自动轮换、死种自动换源重下、失败整理定时重试、小包自动清理与磁盘水位保护。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "IOTA233"
     author_url = "https://github.com/IOTA233"
     project_url = "https://github.com/IOTA233/IOTA233-MoviePilot-Plugins"
@@ -138,6 +159,7 @@ class QbRelay(_PluginBase):
     _debounce_timer: Optional[threading.Timer] = None
     _disk_paused: bool = False
     _disk_alert_sent: bool = False
+    _unverified_warned: Set[str] = set()
 
     def init_plugin(self, config: dict = None):
         self.stop_service()
@@ -523,10 +545,84 @@ class QbRelay(_PluginBase):
         text = str(err_msg or "").strip()
         if not text:
             return True
+        low = text.lower()
+        # 优先判定 115/网络/超时等瞬态错误为可重试，避免被“已跳过整理”等保护文案误杀
+        for kw in TRANSIENT_RETRYABLE_TRANSFER_ERRORS:
+            if kw.lower() in low:
+                return True
         for kw in NON_RETRYABLE_TRANSFER_ERRORS:
             if kw in text:
                 return False
         return True
+
+    def _verify_files_transferred_ok(
+        self,
+        save_path: str,
+        files: List[Any],
+        target_video_ids: List[int],
+    ) -> Tuple[bool, str]:
+        """
+        删除本地文件或删种前的真值安全校验：
+        核查 MoviePilot user.db，确保所有目标视频文件：
+        1. 在 transferpending 中不存在未终结/失败/待复核记录；
+        2. 在 transferhistory 中最新一条整理记录为 status=1（确认成功入库）。
+        防止 MP 整理失败后仍打上「已整理」标签导致误删未入库片源。
+        """
+        if not save_path or not target_video_ids:
+            return False, "缺少路径或视频文件列表"
+
+        db_path = Path(settings.CONFIG_PATH) / "user.db"
+        if not db_path.exists():
+            return False, "未找到 MoviePilot 数据库 user.db，拒绝盲删"
+
+        mapped_save = Path(self._map_qb_path_to_local(save_path))
+        target_set = set(target_video_ids)
+        check_paths: List[str] = []
+        for idx, f in enumerate(files):
+            fid = int(getattr(f, "index", f.get("index", idx) if isinstance(f, dict) else idx))
+            if fid not in target_set:
+                continue
+            rel_name = str(getattr(f, "name", f.get("name", "") if isinstance(f, dict) else ""))
+            if rel_name:
+                check_paths.append(str(mapped_save / rel_name))
+
+        if not check_paths:
+            return False, "未解析到目标视频文件路径"
+
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            cur = conn.cursor()
+            for src_path in check_paths:
+                # 1. 检查 transferpending 是否有正在处理、等待重试、人工复核或失败的任务
+                cur.execute(
+                    "SELECT execution_state, last_error FROM transferpending "
+                    "WHERE src_path = ? AND execution_state IN ('failed', 'manual_review', 'running', 'retry_wait', 'not_started') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (src_path,),
+                )
+                pend = cur.fetchone()
+                if pend:
+                    conn.close()
+                    return False, f"整理队列存在未完成/失败任务 ({pend[0]}): {os.path.basename(src_path)}"
+
+                # 2. 检查 transferhistory 最新一条记录必须为 status = 1（成功）
+                cur.execute(
+                    "SELECT status, errmsg FROM transferhistory "
+                    "WHERE src = ? ORDER BY id DESC LIMIT 1",
+                    (src_path,),
+                )
+                hist = cur.fetchone()
+                if not hist:
+                    conn.close()
+                    return False, f"整理历史未找到成功记录: {os.path.basename(src_path)}"
+                if int(hist[0] or 0) != 1:
+                    conn.close()
+                    return False, f"最近一次整理失败 (status={hist[0]}): {os.path.basename(src_path)}"
+
+            conn.close()
+            return True, "ok"
+        except Exception as err:
+            return False, f"核查 MP 数据库异常: {err}"
 
     def _retry_failed_transfers(self, now_ts: float, now_str: str) -> int:
         """
@@ -944,8 +1040,18 @@ class QbRelay(_PluginBase):
                         files = qb.get_files(tid=thash) or []
                         ordered_vids, _, _ = self._extract_video_and_sub_map(files)
                         if tsize < threshold_bytes or len(ordered_vids) < 2:
+                            ok_del, reason = self._verify_files_transferred_ok(tsave_path, files, ordered_vids)
+                            if not ok_del:
+                                warn_key = f"small:{thash}"
+                                if warn_key not in self._unverified_warned:
+                                    self._unverified_warned.add(warn_key)
+                                    logger.warning(
+                                        f"{self.LOG_TAG}[{svc_name}] 防误删拦截！小包《{tname}》虽带有「{self._transferred_tag}」标签，但未确认成功入库（{reason}），保留种子及文件等待重试"
+                                    )
+                                continue
+                            self._unverified_warned.discard(f"small:{thash}")
                             logger.info(
-                                f"{self.LOG_TAG}[{svc_name}] 小包/单文件《{tname}》已整理入库，自动删除种子及本地文件"
+                                f"{self.LOG_TAG}[{svc_name}] 小包/单文件《{tname}》已核验确认入库成功，自动删除种子及本地文件"
                             )
                             qb.delete_torrents(delete_file=True, ids=thash)
                             continue
@@ -1008,6 +1114,16 @@ class QbRelay(_PluginBase):
                     files = qb.get_files(tid=thash)
                     if not files:
                         continue
+                    ok_del, reason = self._verify_files_transferred_ok(tsave_path, files, active_ids)
+                    if not ok_del:
+                        warn_key = f"relay:{thash}:{active_ids}"
+                        if warn_key not in self._unverified_warned:
+                            self._unverified_warned.add(warn_key)
+                            logger.warning(
+                                f"{self.LOG_TAG}[{svc_name}] 防误删拦截！大季包《{tname}》当前批次 {active_ids} 虽带有「{self._transferred_tag}」标签，但未确认成功入库（{reason}），暂不删本地文件、暂不推进下一集"
+                            )
+                        continue
+                    self._unverified_warned.discard(f"relay:{thash}:{active_ids}")
                     _, video_to_subs, all_ids = self._extract_video_and_sub_map(files)
 
                     done_file_ids: Set[int] = set(active_ids)
